@@ -28,21 +28,26 @@ const DISPLAY_HEIGHT: f32 = ZOOM_SCALE / 150.0 * 250.0;
 const FTLE_DISPLAY_COLOR_MAX: f32 = 0.5;
 
 //particle settings
-const AMOUNT_OF_PARTICLES: i32 = 1000;
+const AMOUNT_OF_PARTICLES: i32 = 10000;
 const CENTER_SPAWN_X: f32 = 1.0;
 const X_AMPLITUDE: f32 = 1.0;
 const CENTER_SPAWN_Y: f32 = 0.5;
 const Y_AMPLITUDE: f32 = 0.5;
 
-//ftle settings
-const GRID_COLS: f32 = 80.0;
+//ftle render settings
+const GRID_COLS: f32 = 300.0;
 const GRID_ROWS: f32 = GRID_COLS / 2.0;
 const GRID_CALC_T0: f32 = 0.0;
 const GRID_CALC_TF: f32 = 10.0;
 
-const DYNAMIC_FTLE: bool = true;
+const DYNAMIC_FTLE: bool = false;
+const SHOW_FTLE_HEATMAP: bool = false;
+const SHOW_REAL_MATERIAL_BARRIER: bool = true;
+const BARRIER_INSTANT: f32 = 0.0;
+const BARRIER_TOLERANCE: f32 = 0.8;
+
 const FTLE_PERIOD: f32 = 10.0; //depende da função fluxo que estamos utilizando
-const TIME_PER_FTLE: f32 = 0.1;
+const TIME_PER_FTLE: f32 = 0.5;
 
 //simulation settings
 const TIME_BETWEEN_SAMPLES: f32 = 0.1; //in seconds
@@ -74,6 +79,7 @@ struct AppState {
     canvas: Canvas<OpenGl>,
     color: u8,
     particles: Vec<Particle>,
+    barrier_particles: Vec<Particle>,
     current_time: f32,
     ftle_cells_imgs: Vec<femtovg::ImageId>,
 }
@@ -102,7 +108,6 @@ fn velocity_field(x: f32, y: f32, t: f32) -> (f32, f32) {
 }
 
 fn rk4_advect(mut x: f32, mut y: f32, mut t: f32, t_end: f32, steps: usize) -> (f32, f32) {
-
     if steps == 0 || (t_end - t).abs() < 1e-6 {
         return (x, y);
     }
@@ -123,13 +128,13 @@ fn rk4_advect(mut x: f32, mut y: f32, mut t: f32, t_end: f32, steps: usize) -> (
 }
 
 fn deformation_gradient(x0: f32, y0: f32, t0: f32, t: f32) -> [f32; 4] {
-    let delta = 1e-4; // perturbação infinitesimal controlada
+    let delta = 1e-3; // perturbação infinitesimal controlada
     let steps = ((t - t0).abs() * 20.0).max(10.0) as usize;
 
     let (px_plus, py_plus) = rk4_advect(x0 + delta, y0, t0, t, steps); //+delta no x
     let (px_minus, py_minus) = rk4_advect(x0 - delta, y0, t0, t, steps); //-delta no x
     let (qx_plus, qy_plus) = rk4_advect(x0, y0 + delta, t0, t, steps); //+delta no y
-    let (qx_minus, qy_minus) = rk4_advect(x0, y0 - delta, t0, t, steps);//-delta no y
+    let (qx_minus, qy_minus) = rk4_advect(x0, y0 - delta, t0, t, steps); //-delta no y
 
     let two_delta = 2.0 * delta;
 
@@ -211,7 +216,7 @@ fn turbo_heat_map(t: f32, max: f32) -> (u8, u8, u8) {
     );
 }
 
-fn precompute_ftle_grid(t0: f32, t_f: f32) -> Vec<FtleCell> {
+fn precompute_ftle_grid(t0: f32, t_f: f32, calc_barrier: bool) -> (Vec<FtleCell>, Vec<Particle>) {
     let x_min = 0.0;
     let x_max = 2.0;
     let y_min = 0.0;
@@ -219,8 +224,19 @@ fn precompute_ftle_grid(t0: f32, t_f: f32) -> Vec<FtleCell> {
 
     let dx = (x_max - x_min) / GRID_COLS as f32;
     let dy = (y_max - y_min) / GRID_ROWS as f32;
-    
-    let mut cells = vec![FtleCell{screen_x:0.0, screen_y:0.0, cell_w:0.0, cell_h:0.0, color:(0,0,0)}; (GRID_ROWS*GRID_COLS) as usize];
+
+    let mut cells = vec![
+        FtleCell {
+            screen_x: 0.0,
+            screen_y: 0.0,
+            cell_w: 0.0,
+            cell_h: 0.0,
+            color: (0, 0, 0)
+        };
+        (GRID_ROWS * GRID_COLS) as usize
+    ];
+
+    let mut barrier_particles = Vec::new();
 
     for row in 0..GRID_ROWS as i32 {
         let y = y_min + (row as f32 + 0.5) * dy;
@@ -231,17 +247,23 @@ fn precompute_ftle_grid(t0: f32, t_f: f32) -> Vec<FtleCell> {
             let cg = cauchy_green_tensor(grad);
             let ftle = compute_ftle(cg, t_f - t0);
 
-            cells[(row*GRID_COLS as i32 + col) as usize] = FtleCell {
+            cells[(row * GRID_COLS as i32 + col) as usize] = FtleCell {
                 screen_x: x * ZOOM_SCALE + DISPLAY_OFFSET_X,
                 screen_y: y * ZOOM_SCALE + DISPLAY_OFFSET_Y,
                 cell_w: dx * ZOOM_SCALE,
                 cell_h: dy * ZOOM_SCALE,
                 color: turbo_heat_map(ftle, FTLE_DISPLAY_COLOR_MAX),
             };
-            
+
+            if calc_barrier
+                && SHOW_REAL_MATERIAL_BARRIER
+                && ftle > FTLE_DISPLAY_COLOR_MAX * BARRIER_TOLERANCE
+            {
+                barrier_particles.push(Particle { x, y });
+            }
         }
     }
-    cells
+    (cells, barrier_particles)
 }
 
 impl ApplicationHandler for App {
@@ -305,19 +327,85 @@ impl ApplicationHandler for App {
 
         let mut cached_img_ids: Vec<ImageId> = vec![];
 
-        if DYNAMIC_FTLE {
+        if SHOW_FTLE_HEATMAP {
+            if DYNAMIC_FTLE {
+                let mut every_grid_ftle_cells = vec![
+                    vec![
+                        FtleCell {
+                            screen_x: 0.0,
+                            screen_y: 0.0,
+                            cell_w: 0.0,
+                            cell_h: 0.0,
+                            color: (0, 0, 0)
+                        };
+                        (GRID_ROWS * GRID_COLS) as usize
+                    ];
+                    (FTLE_PERIOD / TIME_PER_FTLE) as usize
+                ];
 
-            let mut every_grid_ftle_cells = vec![vec![FtleCell{screen_x:0.0, screen_y:0.0, cell_w:0.0, cell_h:0.0, color:(0,0,0)}; (GRID_ROWS * GRID_COLS) as usize]; (FTLE_PERIOD / TIME_PER_FTLE) as usize];
+                every_grid_ftle_cells
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(i, ftle_cell_grid)| {
+                        (*ftle_cell_grid, _) = precompute_ftle_grid(
+                            GRID_CALC_T0 + TIME_PER_FTLE * i as f32,
+                            GRID_CALC_TF + TIME_PER_FTLE * i as f32,
+                            false,
+                        );
+                        println!(
+                            "precomputed the {} of {} ftle!",
+                            i,
+                            FTLE_PERIOD / TIME_PER_FTLE
+                        );
+                    });
 
-            every_grid_ftle_cells.par_iter_mut().enumerate().for_each(|(i, ftle_cell_grid)|{
-                (*ftle_cell_grid) = precompute_ftle_grid(
-                    GRID_CALC_T0 + TIME_PER_FTLE * i as f32,
-                    GRID_CALC_TF + TIME_PER_FTLE * i as f32,
-                );
-                println!("precomputed the {} of {} ftle!", i, FTLE_PERIOD / TIME_PER_FTLE);
-            });
+                for i in 0..(FTLE_PERIOD / TIME_PER_FTLE) as i32 {
+                    let cache_image_id = canvas
+                        .create_image_empty(
+                            cache_width,
+                            cache_height,
+                            femtovg::PixelFormat::Rgba8,
+                            ImageFlags::empty(), // or ImageFlags::empty()
+                        )
+                        .expect("Failed to create offscreen image");
 
-            for i in 0..(FTLE_PERIOD / TIME_PER_FTLE) as i32 {
+                    // 1. Direct drawing to the off-screen image
+                    canvas.set_render_target(RenderTarget::Image(cache_image_id));
+
+                    // 2. Clear the target
+                    canvas.clear_rect(
+                        0,
+                        0,
+                        cache_width as u32,
+                        cache_height as u32,
+                        femtovg::Color::rgba(0, 0, 0, 0),
+                    );
+
+                    // 3. Draw ftle static squares
+
+                    let ftle_cells = &every_grid_ftle_cells[i as usize];
+
+                    for ftle_cell in ftle_cells {
+                        let mut square = Path::new();
+                        square.rect(
+                            ftle_cell.screen_x,
+                            ftle_cell.screen_y,
+                            ftle_cell.cell_w,
+                            ftle_cell.cell_h,
+                        );
+                        let rgb_values = ftle_cell.color;
+                        let stroke_paint =
+                            Paint::color(Color::rgb(rgb_values.0, rgb_values.1, rgb_values.2));
+                        canvas.fill_path(&square, &stroke_paint);
+                    }
+                    cached_img_ids.push(cache_image_id);
+                    println!(
+                        "ftle image {} of {} calculated!",
+                        i + 1,
+                        FTLE_PERIOD as f32 / TIME_PER_FTLE
+                    );
+                }
+            } else {
                 let cache_image_id = canvas
                     .create_image_empty(
                         cache_width,
@@ -341,7 +429,7 @@ impl ApplicationHandler for App {
 
                 // 3. Draw ftle static squares
 
-                let ftle_cells = &every_grid_ftle_cells[i as usize];
+                let (ftle_cells, _) = precompute_ftle_grid(GRID_CALC_T0, GRID_CALC_TF, false);
 
                 for ftle_cell in ftle_cells {
                     let mut square = Path::new();
@@ -357,53 +445,9 @@ impl ApplicationHandler for App {
                     canvas.fill_path(&square, &stroke_paint);
                 }
                 cached_img_ids.push(cache_image_id);
-                println!(
-                    "ftle image {} of {} calculated!",
-                    i + 1,
-                    FTLE_PERIOD as f32 / TIME_PER_FTLE
-                );
             }
-        } else {
-            let cache_image_id = canvas
-                .create_image_empty(
-                    cache_width,
-                    cache_height,
-                    femtovg::PixelFormat::Rgba8,
-                    ImageFlags::empty(), // or ImageFlags::empty()
-                )
-                .expect("Failed to create offscreen image");
-
-            // 1. Direct drawing to the off-screen image
-            canvas.set_render_target(RenderTarget::Image(cache_image_id));
-
-            // 2. Clear the target
-            canvas.clear_rect(
-                0,
-                0,
-                cache_width as u32,
-                cache_height as u32,
-                femtovg::Color::rgba(0, 0, 0, 0),
-            );
-
-            // 3. Draw ftle static squares
-
-            let ftle_cells = precompute_ftle_grid(GRID_CALC_T0, GRID_CALC_TF);
-
-            for ftle_cell in ftle_cells {
-                let mut square = Path::new();
-                square.rect(
-                    ftle_cell.screen_x,
-                    ftle_cell.screen_y,
-                    ftle_cell.cell_w,
-                    ftle_cell.cell_h,
-                );
-                let rgb_values = ftle_cell.color;
-                let stroke_paint =
-                    Paint::color(Color::rgb(rgb_values.0, rgb_values.1, rgb_values.2));
-                canvas.fill_path(&square, &stroke_paint);
-            }
-            cached_img_ids.push(cache_image_id);
         }
+        let (_, barrier_particles) = precompute_ftle_grid(BARRIER_INSTANT, GRID_CALC_TF, true);
 
         // 4. Switch back to the main display
         canvas.set_render_target(RenderTarget::Screen);
@@ -415,8 +459,9 @@ impl ApplicationHandler for App {
             canvas,
             color: 0,
             particles: generate_initial_particles(AMOUNT_OF_PARTICLES),
+            barrier_particles: barrier_particles,
             ftle_cells_imgs: cached_img_ids,
-            current_time: 0.0,
+            current_time: BARRIER_INSTANT,
         });
     }
 
@@ -445,7 +490,6 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 let dt = TIME_BETWEEN_SAMPLES;
-                state.current_time += dt;
 
                 let size = state.window.inner_size();
                 let scale = state.window.scale_factor() as f32;
@@ -457,32 +501,35 @@ impl ApplicationHandler for App {
 
                 // 2. Draw particles and update position
                 let ftle_img_paint;
-                if DYNAMIC_FTLE {
-                    ftle_img_paint = Paint::image(
-                        state.ftle_cells_imgs
-                            [(state.current_time % FTLE_PERIOD).div_euclid(TIME_PER_FTLE) as usize],
-                        0.0,
-                        0.0,
-                        DISPLAY_WIDTH,
-                        DISPLAY_HEIGHT,
-                        0.0,
-                        1.0,
-                    );
-                } else {
-                    ftle_img_paint = Paint::image(
-                        state.ftle_cells_imgs[0],
-                        0.0,
-                        0.0,
-                        DISPLAY_WIDTH,
-                        DISPLAY_HEIGHT,
-                        0.0,
-                        1.0,
-                    );
-                }
+                if SHOW_FTLE_HEATMAP {
+                    if DYNAMIC_FTLE {
+                        ftle_img_paint = Paint::image(
+                            state.ftle_cells_imgs[(state.current_time % FTLE_PERIOD)
+                                .div_euclid(TIME_PER_FTLE)
+                                as usize],
+                            0.0,
+                            0.0,
+                            DISPLAY_WIDTH,
+                            DISPLAY_HEIGHT,
+                            0.0,
+                            1.0,
+                        );
+                    } else {
+                        ftle_img_paint = Paint::image(
+                            state.ftle_cells_imgs[0],
+                            0.0,
+                            0.0,
+                            DISPLAY_WIDTH,
+                            DISPLAY_HEIGHT,
+                            0.0,
+                            1.0,
+                        );
+                    }
 
-                let mut ftle_rect = Path::new();
-                ftle_rect.rect(0.0, 0.0, DISPLAY_WIDTH, DISPLAY_HEIGHT);
-                state.canvas.fill_path(&ftle_rect, &ftle_img_paint);
+                    let mut ftle_rect = Path::new();
+                    ftle_rect.rect(0.0, 0.0, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+                    state.canvas.fill_path(&ftle_rect, &ftle_img_paint);
+                }
 
                 for particle in &mut state.particles {
                     let mut circle = Path::new();
@@ -496,10 +543,44 @@ impl ApplicationHandler for App {
                     stroke_paint.set_line_width(5.0);
                     state.canvas.stroke_path(&mut circle, &stroke_paint);
 
-                    let (vx, vy) =
-                        velocity_field(particle.x, particle.y, state.current_time as f32);
-                    particle.x += vx * dt;
-                    particle.y += vy * dt;
+                    // let (vx, vy) =
+                    //     velocity_field(particle.x, particle.y, state.current_time as f32);
+                    // particle.x += vx * dt;
+                    // particle.y += vy * dt; //EULER EXPLICITO
+
+                    (particle.x, particle.y) = rk4_advect(
+                        particle.x,
+                        particle.y,
+                        state.current_time,
+                        state.current_time + dt,
+                        5,
+                    ); // RK4
+                }
+                if SHOW_REAL_MATERIAL_BARRIER {
+                    for barrier_particle in &mut state.barrier_particles {
+                        let mut circle = Path::new();
+                        circle.circle(
+                            barrier_particle.x * ZOOM_SCALE + DISPLAY_OFFSET_X,
+                            barrier_particle.y * ZOOM_SCALE + DISPLAY_OFFSET_Y,
+                            0.001,
+                        );
+                        // let mut stroke_paint = Paint::color(Color::rgb((particle.x / 2.0 * 255.0) as u8, (particle.y / 1.0 * 255.0) as u8, 125));
+                        let mut stroke_paint = Paint::color(Color::rgb(177, 12, 12));
+                        stroke_paint.set_line_width(5.0);
+                        state.canvas.stroke_path(&mut circle, &stroke_paint);
+
+                        // let (vx, vy) =
+                        //     velocity_field(barrier_particle.x, barrier_particle.y, state.current_time as f32);
+                        //     barrier_particle.x += vx * dt;
+                        //     barrier_particle.y += vy * dt; // EULER EXPLICITO
+                        (barrier_particle.x, barrier_particle.y) = rk4_advect(
+                            barrier_particle.x,
+                            barrier_particle.y,
+                            state.current_time,
+                            state.current_time + dt,
+                            5,
+                        ); // RK4
+                    }
                 }
 
                 state.color = state.color.wrapping_add(1);
@@ -507,6 +588,7 @@ impl ApplicationHandler for App {
                 state.canvas.flush();
                 state.gl_surface.swap_buffers(&state.gl_context).unwrap();
 
+                state.current_time += dt;
                 state.window.request_redraw();
             }
             _ => {}
