@@ -19,6 +19,8 @@ use winit::{
     window::{Window, WindowAttributes, WindowId},
 };
 
+use netcdf_reader::{self, NcFile};
+
 //display settings
 const ZOOM_SCALE: f32 = 300.0;
 const DISPLAY_OFFSET_X: f32 = ZOOM_SCALE / 3.0;
@@ -28,26 +30,26 @@ const DISPLAY_HEIGHT: f32 = ZOOM_SCALE / 150.0 * 250.0;
 const FTLE_DISPLAY_COLOR_MAX: f32 = 0.5;
 
 //particle settings
-const AMOUNT_OF_PARTICLES: i32 = 10000;
+const AMOUNT_OF_PARTICLES: i32 = 3000;
 const CENTER_SPAWN_X: f32 = 1.0;
 const X_AMPLITUDE: f32 = 1.0;
 const CENTER_SPAWN_Y: f32 = 0.5;
 const Y_AMPLITUDE: f32 = 0.5;
 
 //ftle render settings
-const GRID_COLS: f32 = 300.0;
+const GRID_COLS: f32 = 400.0;
 const GRID_ROWS: f32 = GRID_COLS / 2.0;
 const GRID_CALC_T0: f32 = 0.0;
 const GRID_CALC_TF: f32 = 10.0;
 
-const DYNAMIC_FTLE: bool = false;
-const SHOW_FTLE_HEATMAP: bool = false;
+const DYNAMIC_FTLE: bool = true;
+const SHOW_FTLE_HEATMAP: bool = true;
 const SHOW_REAL_MATERIAL_BARRIER: bool = true;
 const BARRIER_INSTANT: f32 = 0.0;
 const BARRIER_TOLERANCE: f32 = 0.8;
 
 const FTLE_PERIOD: f32 = 10.0; //depende da função fluxo que estamos utilizando
-const TIME_PER_FTLE: f32 = 0.5;
+const TIME_PER_FTLE: f32 = 1.0;
 
 //simulation settings
 const TIME_BETWEEN_SAMPLES: f32 = 0.1; //in seconds
@@ -92,7 +94,7 @@ struct App {
 fn velocity_field(x: f32, y: f32, t: f32) -> (f32, f32) {
     //receives position and time, returns velocity
 
-    let epsilon = 0.25;
+    let epsilon: f32 = 0.25;
     let a = 0.1;
     let omega = 2.0 * PI / 10.0;
 
@@ -602,10 +604,41 @@ impl ApplicationHandler for App {
     }
 }
 
-fn main() {
+fn main()  -> Result<(), Box<dyn std::error::Error>> {
+
+    let file = NcFile::open("cmems_mod_glo_phy-cur_anfc_0.083deg_P1D-m_1797782884241.nc")?;
+
+    println!("Format: {:?}", file.format());
+
+    // List variables and shapes
+    for var in file.variables()? {
+        println!("Variable: {} | Shape: {:?}", var.name(), var.shape());
+    }
+
+    // Inspect metadata for a specific variable (no .ok_or needed)
+    let var = file.variable("time")?;
+    println!("Dimensions: {:?}, Type: {:?}", var.dimensions(), var.dtype());
+
+    // Read the data directly from `file` into an ndarray::ArrayD<f32>
+    let data: ndarray::ArrayD<f64> = file.read_variable("time")?;
+
+    // Or read any numeric type promoted to f64
+    // let data = file.read_variable_as_f64("temperature")?;
+
+    println!("Read {} values", data.len());
+
+    for info in data{
+        println!("time: {} ", info);
+    }
+
+    Ok(())
+
+
+    /*
     let event_loop = EventLoop::new().expect("Failed to initialize event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
 
     let mut app = App::default();
     event_loop.run_app(&mut app).expect("Application crashed");
+    */
 }
