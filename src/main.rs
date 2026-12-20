@@ -14,7 +14,7 @@ use rayon::iter::{IndexedParallelIterator, IntoParallelRefMutIterator, ParallelI
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::WindowEvent,
+    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::{Window, WindowAttributes, WindowId},
 };
@@ -22,15 +22,15 @@ use winit::{
 use netcdf_reader::{self, NcFile};
 
 //display settings
-const ZOOM_SCALE: f32 = 300.0;
-const DISPLAY_OFFSET_X: f32 = ZOOM_SCALE / 3.0;
-const DISPLAY_OFFSET_Y: f32 = ZOOM_SCALE / 3.0;
-const DISPLAY_WIDTH: f32 = ZOOM_SCALE / 150.0 * 400.0;
-const DISPLAY_HEIGHT: f32 = ZOOM_SCALE / 150.0 * 250.0;
+const ZOOM_SCALE: f32 = 15.0; // para o placeholder flow 300
+const DISPLAY_OFFSET_X: f32 = 1200.0; //ZOOM_SCALE / 3.0
+const DISPLAY_OFFSET_Y: f32 = 120.0; //ZOOM_SCALE / 3.0
+const DISPLAY_WIDTH: f32 = 300.0 / 150.0 * 400.0;
+const DISPLAY_HEIGHT: f32 = 300.0 / 150.0 * 250.0;
 const FTLE_DISPLAY_COLOR_MAX: f32 = 0.5;
 
 //particle settings
-const AMOUNT_OF_PARTICLES: i32 = 3000;
+const AMOUNT_OF_PARTICLES: i32 = 1000;
 const CENTER_SPAWN_X: f32 = 1.0;
 const X_AMPLITUDE: f32 = 1.0;
 const CENTER_SPAWN_Y: f32 = 0.5;
@@ -53,6 +53,9 @@ const TIME_PER_FTLE: f32 = 1.0;
 
 //simulation settings
 const TIME_BETWEEN_SAMPLES: f32 = 0.1; //in seconds
+
+const USE_REAL_DATA: bool = true;
+const EARTH_RADIUS: f32 = 100.0;
 
 #[derive(Clone, Copy, Debug)]
 struct Particle {
@@ -80,10 +83,22 @@ struct AppState {
     gl_context: PossiblyCurrentContext,
     canvas: Canvas<OpenGl>,
     color: u8,
+    is_dragging: bool,
+    last_mouse_pos: (f32, f32),
+    zoom: f32,
+    offset_x: f32,
+    offset_y: f32,
     particles: Vec<Particle>,
     barrier_particles: Vec<Particle>,
     current_time: f32,
     ftle_cells_imgs: Vec<femtovg::ImageId>,
+    time_arr: ndarray::ArrayD<f64>,
+    depth_arr: ndarray::ArrayD<f32>,
+    lat_arr: ndarray::ArrayD<f32>,
+    lon_arr: ndarray::ArrayD<f32>,
+    mercator_grid: Vec<Vec<(f32, f32)>>,
+    uo_arr: ndarray::ArrayD<f32>,
+    vo_arr: ndarray::ArrayD<f32>,
 }
 
 #[derive(Default)]
@@ -91,7 +106,7 @@ struct App {
     state: Option<AppState>,
 }
 
-fn velocity_field(x: f32, y: f32, t: f32) -> (f32, f32) {
+fn placeholder_velocity_field(x: f32, y: f32, t: f32) -> (f32, f32) {
     //receives position and time, returns velocity
 
     let epsilon: f32 = 0.25;
@@ -109,6 +124,17 @@ fn velocity_field(x: f32, y: f32, t: f32) -> (f32, f32) {
     );
 }
 
+fn real_velocity_field(
+    x: f32,
+    y: f32,
+    t: f32,
+    lon_arr: ndarray::ArrayD<f32>,
+    lat_arr: ndarray::ArrayD<f32>,
+    uo: ndarray::ArrayD<f32>,
+    vo: ndarray::ArrayD<f32>,
+) {
+}
+
 fn rk4_advect(mut x: f32, mut y: f32, mut t: f32, t_end: f32, steps: usize) -> (f32, f32) {
     if steps == 0 || (t_end - t).abs() < 1e-6 {
         return (x, y);
@@ -116,10 +142,12 @@ fn rk4_advect(mut x: f32, mut y: f32, mut t: f32, t_end: f32, steps: usize) -> (
     let dt = (t_end - t) / steps as f32;
 
     for _ in 0..steps {
-        let (k1_x, k1_y) = velocity_field(x, y, t);
-        let (k2_x, k2_y) = velocity_field(x + 0.5 * dt * k1_x, y + 0.5 * dt * k1_y, t + 0.5 * dt);
-        let (k3_x, k3_y) = velocity_field(x + 0.5 * dt * k2_x, y + 0.5 * dt * k2_y, t + 0.5 * dt);
-        let (k4_x, k4_y) = velocity_field(x + dt * k3_x, y + dt * k3_y, t + dt);
+        let (k1_x, k1_y) = placeholder_velocity_field(x, y, t);
+        let (k2_x, k2_y) =
+            placeholder_velocity_field(x + 0.5 * dt * k1_x, y + 0.5 * dt * k1_y, t + 0.5 * dt);
+        let (k3_x, k3_y) =
+            placeholder_velocity_field(x + 0.5 * dt * k2_x, y + 0.5 * dt * k2_y, t + 0.5 * dt);
+        let (k4_x, k4_y) = placeholder_velocity_field(x + dt * k3_x, y + dt * k3_y, t + dt);
 
         x += (dt / 6.0) * (k1_x + 2.0 * k2_x + 2.0 * k3_x + k4_x);
         y += (dt / 6.0) * (k1_y + 2.0 * k2_y + 2.0 * k3_y + k4_y);
@@ -268,6 +296,23 @@ fn precompute_ftle_grid(t0: f32, t_f: f32, calc_barrier: bool) -> (Vec<FtleCell>
     (cells, barrier_particles)
 }
 
+fn latlon_mercator_xy(lat: f32, lon: f32) -> (f32, f32) {
+    let x = EARTH_RADIUS * lon.to_radians();
+    let y = EARTH_RADIUS
+        * (std::f32::consts::FRAC_PI_4 + lat.to_radians() / 2.0)
+            .tan()
+            .ln();
+    (x, y)
+}
+
+fn flow_time_linear_interpol(curr: f32, next: f32, tf: f32, dt: f32) -> f32 {
+    let dy = next - curr;
+    let dx = tf;
+    let a = dy / dx;
+
+    return a * dt + curr;
+}
+
 impl ApplicationHandler for App {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.state.is_some() {
@@ -329,39 +374,99 @@ impl ApplicationHandler for App {
 
         let mut cached_img_ids: Vec<ImageId> = vec![];
 
-        if SHOW_FTLE_HEATMAP {
-            if DYNAMIC_FTLE {
-                let mut every_grid_ftle_cells = vec![
-                    vec![
-                        FtleCell {
-                            screen_x: 0.0,
-                            screen_y: 0.0,
-                            cell_w: 0.0,
-                            cell_h: 0.0,
-                            color: (0, 0, 0)
-                        };
-                        (GRID_ROWS * GRID_COLS) as usize
+        let file = NcFile::open("cmems_mod_glo_phy-cur_anfc_0.083deg_P1D-m_1797782884241.nc")
+            .expect("não foi possível abrir o arquivo .nc");
+
+        println!("Format: {:?}", file.format());
+
+        // List variables and shapes
+        for var in file
+            .variables()
+            .expect("não foi possível ler as variáveis do arquivo.")
+        {
+            println!("Variable: {} | Shape: {:?}", var.name(), var.shape());
+        }
+
+        let mut barrier_particles = Vec::new();
+        if !USE_REAL_DATA {
+            if SHOW_FTLE_HEATMAP {
+                if DYNAMIC_FTLE {
+                    let mut every_grid_ftle_cells = vec![
+                        vec![
+                            FtleCell {
+                                screen_x: 0.0,
+                                screen_y: 0.0,
+                                cell_w: 0.0,
+                                cell_h: 0.0,
+                                color: (0, 0, 0)
+                            };
+                            (GRID_ROWS * GRID_COLS) as usize
+                        ];
+                        (FTLE_PERIOD / TIME_PER_FTLE) as usize
                     ];
-                    (FTLE_PERIOD / TIME_PER_FTLE) as usize
-                ];
 
-                every_grid_ftle_cells
-                    .par_iter_mut()
-                    .enumerate()
-                    .for_each(|(i, ftle_cell_grid)| {
-                        (*ftle_cell_grid, _) = precompute_ftle_grid(
-                            GRID_CALC_T0 + TIME_PER_FTLE * i as f32,
-                            GRID_CALC_TF + TIME_PER_FTLE * i as f32,
-                            false,
+                    every_grid_ftle_cells.par_iter_mut().enumerate().for_each(
+                        |(i, ftle_cell_grid)| {
+                            (*ftle_cell_grid, _) = precompute_ftle_grid(
+                                GRID_CALC_T0 + TIME_PER_FTLE * i as f32,
+                                GRID_CALC_TF + TIME_PER_FTLE * i as f32,
+                                false,
+                            );
+                            println!(
+                                "precomputed the {} of {} ftle!",
+                                i,
+                                FTLE_PERIOD / TIME_PER_FTLE
+                            );
+                        },
+                    );
+
+                    for i in 0..(FTLE_PERIOD / TIME_PER_FTLE) as i32 {
+                        let cache_image_id = canvas
+                            .create_image_empty(
+                                cache_width,
+                                cache_height,
+                                femtovg::PixelFormat::Rgba8,
+                                ImageFlags::empty(), // or ImageFlags::empty()
+                            )
+                            .expect("Failed to create offscreen image");
+
+                        // 1. Direct drawing to the off-screen image
+                        canvas.set_render_target(RenderTarget::Image(cache_image_id));
+
+                        // 2. Clear the target
+                        canvas.clear_rect(
+                            0,
+                            0,
+                            cache_width as u32,
+                            cache_height as u32,
+                            femtovg::Color::rgba(0, 0, 0, 0),
                         );
+
+                        // 3. Draw ftle static squares
+
+                        let ftle_cells = &every_grid_ftle_cells[i as usize];
+
+                        for ftle_cell in ftle_cells {
+                            let mut square = Path::new();
+                            square.rect(
+                                ftle_cell.screen_x,
+                                ftle_cell.screen_y,
+                                ftle_cell.cell_w,
+                                ftle_cell.cell_h,
+                            );
+                            let rgb_values = ftle_cell.color;
+                            let stroke_paint =
+                                Paint::color(Color::rgb(rgb_values.0, rgb_values.1, rgb_values.2));
+                            canvas.fill_path(&square, &stroke_paint);
+                        }
+                        cached_img_ids.push(cache_image_id);
                         println!(
-                            "precomputed the {} of {} ftle!",
-                            i,
-                            FTLE_PERIOD / TIME_PER_FTLE
+                            "ftle image {} of {} calculated!",
+                            i + 1,
+                            FTLE_PERIOD as f32 / TIME_PER_FTLE
                         );
-                    });
-
-                for i in 0..(FTLE_PERIOD / TIME_PER_FTLE) as i32 {
+                    }
+                } else {
                     let cache_image_id = canvas
                         .create_image_empty(
                             cache_width,
@@ -385,7 +490,7 @@ impl ApplicationHandler for App {
 
                     // 3. Draw ftle static squares
 
-                    let ftle_cells = &every_grid_ftle_cells[i as usize];
+                    let (ftle_cells, _) = precompute_ftle_grid(GRID_CALC_T0, GRID_CALC_TF, false);
 
                     for ftle_cell in ftle_cells {
                         let mut square = Path::new();
@@ -401,55 +506,26 @@ impl ApplicationHandler for App {
                         canvas.fill_path(&square, &stroke_paint);
                     }
                     cached_img_ids.push(cache_image_id);
-                    println!(
-                        "ftle image {} of {} calculated!",
-                        i + 1,
-                        FTLE_PERIOD as f32 / TIME_PER_FTLE
-                    );
                 }
-            } else {
-                let cache_image_id = canvas
-                    .create_image_empty(
-                        cache_width,
-                        cache_height,
-                        femtovg::PixelFormat::Rgba8,
-                        ImageFlags::empty(), // or ImageFlags::empty()
-                    )
-                    .expect("Failed to create offscreen image");
+            }
+            (_, barrier_particles) = precompute_ftle_grid(BARRIER_INSTANT, GRID_CALC_TF, true);
+        }
 
-                // 1. Direct drawing to the off-screen image
-                canvas.set_render_target(RenderTarget::Image(cache_image_id));
+        let lat_arr = file
+            .read_variable("latitude")
+            .expect("não foi possível acessar a variável 'latitude'");
+        let lon_arr = file
+            .read_variable("longitude")
+            .expect("não foi possível acessar a variável 'longitude'");
 
-                // 2. Clear the target
-                canvas.clear_rect(
-                    0,
-                    0,
-                    cache_width as u32,
-                    cache_height as u32,
-                    femtovg::Color::rgba(0, 0, 0, 0),
-                );
+        let mut mercator_grid: Vec<Vec<(f32, f32)>> =
+            vec![vec![(0.0, 0.0); lon_arr.len() as usize]; lat_arr.len() as usize];
 
-                // 3. Draw ftle static squares
-
-                let (ftle_cells, _) = precompute_ftle_grid(GRID_CALC_T0, GRID_CALC_TF, false);
-
-                for ftle_cell in ftle_cells {
-                    let mut square = Path::new();
-                    square.rect(
-                        ftle_cell.screen_x,
-                        ftle_cell.screen_y,
-                        ftle_cell.cell_w,
-                        ftle_cell.cell_h,
-                    );
-                    let rgb_values = ftle_cell.color;
-                    let stroke_paint =
-                        Paint::color(Color::rgb(rgb_values.0, rgb_values.1, rgb_values.2));
-                    canvas.fill_path(&square, &stroke_paint);
-                }
-                cached_img_ids.push(cache_image_id);
+        for (i, lat) in lat_arr.iter().enumerate() {
+            for (j, lon) in lon_arr.iter().enumerate() {
+                mercator_grid[i][j] = latlon_mercator_xy(*lat, *lon);
             }
         }
-        let (_, barrier_particles) = precompute_ftle_grid(BARRIER_INSTANT, GRID_CALC_TF, true);
 
         // 4. Switch back to the main display
         canvas.set_render_target(RenderTarget::Screen);
@@ -460,10 +536,30 @@ impl ApplicationHandler for App {
             gl_context,
             canvas,
             color: 0,
+            is_dragging: false,
+            last_mouse_pos: (0.0, 0.0),
+            zoom: ZOOM_SCALE,
+            offset_x: DISPLAY_OFFSET_X,
+            offset_y: DISPLAY_OFFSET_Y,
             particles: generate_initial_particles(AMOUNT_OF_PARTICLES),
             barrier_particles: barrier_particles,
             ftle_cells_imgs: cached_img_ids,
             current_time: BARRIER_INSTANT,
+            time_arr: file
+                .read_variable("time")
+                .expect("não foi possível acessar a variável 'time'"),
+            depth_arr: file
+                .read_variable("depth")
+                .expect("não foi possível acessar a variável 'depth'"),
+            lat_arr: lat_arr,
+            lon_arr: lon_arr,
+            mercator_grid: mercator_grid,
+            uo_arr: file
+                .read_variable("uo")
+                .expect("não foi possível acessar a variável 'uo'"),
+            vo_arr: file
+                .read_variable("vo")
+                .expect("não foi possível acessar a variável 'vo'"),
         });
     }
 
@@ -490,6 +586,50 @@ impl ApplicationHandler for App {
                     );
                 }
             }
+            WindowEvent::MouseInput {
+                state: btn_state,
+                button: MouseButton::Left,
+                ..
+            } => {
+                state.is_dragging = btn_state == ElementState::Pressed; //checa se o mouse está pressionado
+                println!(
+                    "lat 0: {}, lon 0: {}",
+                    state.lat_arr[[0]],
+                    state.lon_arr[[0]]
+                );
+            }
+
+            WindowEvent::CursorMoved { position, .. } => {
+                let current_pos = (position.x as f32, position.y as f32);
+
+                if state.is_dragging {
+                    let dx = current_pos.0 - state.last_mouse_pos.0;
+                    let dy = current_pos.1 - state.last_mouse_pos.1;
+
+                    state.offset_x += dx;
+                    state.offset_y += dy;
+                }
+
+                // Sempre atualize a última posição, mesmo sem estar arrastando,
+                // para evitar um "salto" quando o usuário clicar.
+                state.last_mouse_pos = current_pos;
+            }
+            WindowEvent::MouseWheel { delta, .. } => {
+                let scroll_y = match delta {
+                    MouseScrollDelta::LineDelta(_x, y) => y,
+                    MouseScrollDelta::PixelDelta(pos) => (pos.y as f32) * 0.05, // escala para ficar próximo de LineDelta
+                };
+
+                if scroll_y > 0.0 {
+                    // Scroll para cima: aumenta o zoom (ex.: +10%)
+                    state.zoom *= 1.1;
+                    state.offset_x += DISPLAY_WIDTH * 0.1;
+                } else if scroll_y < 0.0 {
+                    // Scroll para baixo: diminui o zoom (ex.: -10%)
+                    state.zoom *= 0.9;
+                    state.offset_x -= DISPLAY_WIDTH * 0.1;
+                }
+            }
             WindowEvent::RedrawRequested => {
                 let dt = TIME_BETWEEN_SAMPLES;
 
@@ -501,69 +641,112 @@ impl ApplicationHandler for App {
                     .canvas
                     .clear_rect(0, 0, size.width, size.height, Color::rgb(150, 150, 150));
 
-                // 2. Draw particles and update position
                 let ftle_img_paint;
-                if SHOW_FTLE_HEATMAP {
-                    if DYNAMIC_FTLE {
-                        ftle_img_paint = Paint::image(
-                            state.ftle_cells_imgs[(state.current_time % FTLE_PERIOD)
-                                .div_euclid(TIME_PER_FTLE)
-                                as usize],
-                            0.0,
-                            0.0,
-                            DISPLAY_WIDTH,
-                            DISPLAY_HEIGHT,
-                            0.0,
-                            1.0,
-                        );
-                    } else {
-                        ftle_img_paint = Paint::image(
-                            state.ftle_cells_imgs[0],
-                            0.0,
-                            0.0,
-                            DISPLAY_WIDTH,
-                            DISPLAY_HEIGHT,
-                            0.0,
-                            1.0,
-                        );
+                if !USE_REAL_DATA {
+                    if SHOW_FTLE_HEATMAP {
+                        if DYNAMIC_FTLE {
+                            ftle_img_paint = Paint::image(
+                                state.ftle_cells_imgs[(state.current_time % FTLE_PERIOD)
+                                    .div_euclid(TIME_PER_FTLE)
+                                    as usize],
+                                0.0,
+                                0.0,
+                                DISPLAY_WIDTH,
+                                DISPLAY_HEIGHT,
+                                0.0,
+                                1.0,
+                            );
+                        } else {
+                            ftle_img_paint = Paint::image(
+                                state.ftle_cells_imgs[0],
+                                0.0,
+                                0.0,
+                                DISPLAY_WIDTH,
+                                DISPLAY_HEIGHT,
+                                0.0,
+                                1.0,
+                            );
+                        }
+
+                        let mut ftle_rect = Path::new();
+                        ftle_rect.rect(0.0, 0.0, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+                        state.canvas.fill_path(&ftle_rect, &ftle_img_paint);
                     }
 
-                    let mut ftle_rect = Path::new();
-                    ftle_rect.rect(0.0, 0.0, DISPLAY_WIDTH, DISPLAY_HEIGHT);
-                    state.canvas.fill_path(&ftle_rect, &ftle_img_paint);
-                }
+                    for particle in &mut state.particles {
+                        let mut circle = Path::new();
+                        circle.circle(
+                            particle.x * state.zoom + state.offset_x,
+                            particle.y * state.zoom + state.offset_y,
+                            0.001,
+                        );
+                        // let mut stroke_paint = Paint::color(Color::rgb((particle.x / 2.0 * 255.0) as u8, (particle.y / 1.0 * 255.0) as u8, 125));
+                        let mut stroke_paint = Paint::color(Color::rgb(255, 255, 255));
+                        stroke_paint.set_line_width(5.0);
+                        state.canvas.stroke_path(&mut circle, &stroke_paint);
 
-                for particle in &mut state.particles {
-                    let mut circle = Path::new();
-                    circle.circle(
-                        particle.x * ZOOM_SCALE + DISPLAY_OFFSET_X,
-                        particle.y * ZOOM_SCALE + DISPLAY_OFFSET_Y,
-                        0.001,
-                    );
-                    // let mut stroke_paint = Paint::color(Color::rgb((particle.x / 2.0 * 255.0) as u8, (particle.y / 1.0 * 255.0) as u8, 125));
-                    let mut stroke_paint = Paint::color(Color::rgb(255, 255, 255));
-                    stroke_paint.set_line_width(5.0);
-                    state.canvas.stroke_path(&mut circle, &stroke_paint);
+                        // let (vx, vy) =
+                        //     placeholder_velocity_field(particle.x, particle.y, state.current_time as f32);
+                        // particle.x += vx * dt;
+                        // particle.y += vy * dt; //EULER EXPLICITO
 
-                    // let (vx, vy) =
-                    //     velocity_field(particle.x, particle.y, state.current_time as f32);
-                    // particle.x += vx * dt;
-                    // particle.y += vy * dt; //EULER EXPLICITO
+                        (particle.x, particle.y) = rk4_advect(
+                            particle.x,
+                            particle.y,
+                            state.current_time,
+                            state.current_time + dt,
+                            5,
+                        ); // RK4
+                    }
+                } else {
+                    for (i, _) in state.lat_arr.iter().enumerate() {
+                        for (j, _) in state.lon_arr.iter().enumerate() {
+                            let mut lat_long_points = Path::new();
 
-                    (particle.x, particle.y) = rk4_advect(
-                        particle.x,
-                        particle.y,
-                        state.current_time,
-                        state.current_time + dt,
-                        5,
-                    ); // RK4
+                            let (x, y) = state.mercator_grid[i][j];
+                            let cx = x * state.zoom + state.offset_x;
+                            let cy = y * state.zoom + state.offset_y;
+
+                            lat_long_points.rect(cx, cy, 10.0, 10.0);
+
+                            let vo =
+                                state.vo_arr[[(state.current_time as usize) % 31, 0, i, j]] * 100.0;
+
+                            let next_vo = state.vo_arr
+                                [[(state.current_time as usize + 1) % 31, 0, i, j]]
+                                * 100.0;
+
+                            // let uo =
+                            //     state.uo_arr[[(state.current_time as usize) % 31, 0, i, j]] * 100.0;
+
+                            // let next_uo = state.uo_arr
+                            //     [[(state.current_time as usize + 1) % 31, 0, i, j]]
+                            //     * 100.0;
+
+                            let draw_val = flow_time_linear_interpol(
+                                vo,
+                                next_vo,
+                                1.0,
+                                state.current_time % 1.0,
+                            );
+
+                            let mut stroke_paint: Paint = if draw_val > 0.0 {
+                                Paint::color(Color::rgb(0, draw_val as u8, 0))
+                            } else {
+                                Paint::color(Color::rgb((draw_val * (-1.0)) as u8, 0, 0))
+                            };
+
+                            stroke_paint.set_line_width(5.0);
+                            state.canvas.fill_path(&mut lat_long_points, &stroke_paint);
+                        }
+                    }
                 }
                 if SHOW_REAL_MATERIAL_BARRIER {
                     for barrier_particle in &mut state.barrier_particles {
                         let mut circle = Path::new();
                         circle.circle(
-                            barrier_particle.x * ZOOM_SCALE + DISPLAY_OFFSET_X,
-                            barrier_particle.y * ZOOM_SCALE + DISPLAY_OFFSET_Y,
+                            barrier_particle.x * state.zoom + state.offset_x,
+                            barrier_particle.y * state.zoom + state.offset_y,
                             0.001,
                         );
                         // let mut stroke_paint = Paint::color(Color::rgb((particle.x / 2.0 * 255.0) as u8, (particle.y / 1.0 * 255.0) as u8, 125));
@@ -572,7 +755,7 @@ impl ApplicationHandler for App {
                         state.canvas.stroke_path(&mut circle, &stroke_paint);
 
                         // let (vx, vy) =
-                        //     velocity_field(barrier_particle.x, barrier_particle.y, state.current_time as f32);
+                        //     placeholder_velocity_field(barrier_particle.x, barrier_particle.y, state.current_time as f32);
                         //     barrier_particle.x += vx * dt;
                         //     barrier_particle.y += vy * dt; // EULER EXPLICITO
                         (barrier_particle.x, barrier_particle.y) = rk4_advect(
@@ -604,41 +787,12 @@ impl ApplicationHandler for App {
     }
 }
 
-fn main()  -> Result<(), Box<dyn std::error::Error>> {
-
-    let file = NcFile::open("cmems_mod_glo_phy-cur_anfc_0.083deg_P1D-m_1797782884241.nc")?;
-
-    println!("Format: {:?}", file.format());
-
-    // List variables and shapes
-    for var in file.variables()? {
-        println!("Variable: {} | Shape: {:?}", var.name(), var.shape());
-    }
-
-    // Inspect metadata for a specific variable (no .ok_or needed)
-    let var = file.variable("time")?;
-    println!("Dimensions: {:?}, Type: {:?}", var.dimensions(), var.dtype());
-
-    // Read the data directly from `file` into an ndarray::ArrayD<f32>
-    let data: ndarray::ArrayD<f64> = file.read_variable("time")?;
-
-    // Or read any numeric type promoted to f64
-    // let data = file.read_variable_as_f64("temperature")?;
-
-    println!("Read {} values", data.len());
-
-    for info in data{
-        println!("time: {} ", info);
-    }
-
-    Ok(())
-
-
-    /*
+fn main() -> Result<(), Box<dyn std::error::Error>> {
     let event_loop = EventLoop::new().expect("Failed to initialize event loop");
     event_loop.set_control_flow(ControlFlow::Poll);
 
     let mut app = App::default();
     event_loop.run_app(&mut app).expect("Application crashed");
-    */
+
+    Ok(())
 }

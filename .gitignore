@@ -12,3 +12,6 @@ rustc-ice-*.txt
 
 # MSVC Windows build debugging files
 *.pdb
+
+# qualquer file de dataset .nc
+*.nc
