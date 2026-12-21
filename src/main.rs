@@ -527,6 +527,13 @@ impl ApplicationHandler for App {
             }
         }
 
+        let (first_x, first_y) = mercator_grid[0][0];
+        let (last_x, _) = mercator_grid[mercator_grid.len()-1][mercator_grid[0].len()-1];
+
+        let zoom_scale = (200.0 - DISPLAY_WIDTH)/(first_x - last_x);
+        let display_offset_x = 100.0 - first_x * zoom_scale;
+        let display_offset_y = 20.0 - first_y * zoom_scale;
+
         // 4. Switch back to the main display
         canvas.set_render_target(RenderTarget::Screen);
 
@@ -538,9 +545,9 @@ impl ApplicationHandler for App {
             color: 0,
             is_dragging: false,
             last_mouse_pos: (0.0, 0.0),
-            zoom: ZOOM_SCALE,
-            offset_x: DISPLAY_OFFSET_X,
-            offset_y: DISPLAY_OFFSET_Y,
+            zoom: zoom_scale,
+            offset_x: display_offset_x,
+            offset_y: display_offset_y,
             particles: generate_initial_particles(AMOUNT_OF_PARTICLES),
             barrier_particles: barrier_particles,
             ftle_cells_imgs: cached_img_ids,
@@ -592,12 +599,11 @@ impl ApplicationHandler for App {
                 ..
             } => {
                 state.is_dragging = btn_state == ElementState::Pressed; //checa se o mouse está pressionado
-                println!(
-                    "lat 0: {}, lon 0: {}",
-                    state.lat_arr[[0]],
-                    state.lon_arr[[0]]
-                );
             }
+
+            //TODO: melhorar visualização para outros datasets, adicionar interpolação bilinear para o flow map, depois testar com partículas e finalmente o projeto inteiro com data real
+            //TODO: também tentar ver paralelizar código na GPU: seria beeeem interessante
+            //TODO: é algo que poderia inclusive ser contemplado no progress report da IC
 
             WindowEvent::CursorMoved { position, .. } => {
                 let current_pos = (position.x as f32, position.y as f32);
