@@ -30,7 +30,7 @@ const DISPLAY_HEIGHT: f32 = 300.0 / 150.0 * 250.0;
 const FTLE_DISPLAY_COLOR_MAX: f32 = 0.5;
 
 //particle settings
-const AMOUNT_OF_PARTICLES: i32 = 1000;
+const AMOUNT_OF_PARTICLES: i32 = 100000;
 const CENTER_SPAWN_X: f32 = 1.0;
 const X_AMPLITUDE: f32 = 1.0;
 const CENTER_SPAWN_Y: f32 = 0.5;
@@ -52,10 +52,11 @@ const FTLE_PERIOD: f32 = 10.0; //depende da função fluxo que estamos utilizand
 const TIME_PER_FTLE: f32 = 1.0;
 
 //simulation settings
-const TIME_BETWEEN_SAMPLES: f32 = 0.1; //in seconds
+const TIME_BETWEEN_SAMPLES: f32 = 1.0; //EM DIAS (CHECAR O DATASET)
 
 const USE_REAL_DATA: bool = true;
-const EARTH_RADIUS: f32 = 100.0;
+const SHOW_REAL_FLOW: bool = false;
+const EARTH_RADIUS: f32 = 6378137.0;
 
 #[derive(Clone, Copy, Debug)]
 struct Particle {
@@ -85,6 +86,7 @@ struct AppState {
     color: u8,
     is_dragging: bool,
     last_mouse_pos: (f32, f32),
+    mouse_pos: (f32, f32),
     zoom: f32,
     offset_x: f32,
     offset_y: f32,
@@ -122,17 +124,6 @@ fn placeholder_velocity_field(x: f32, y: f32, t: f32) -> (f32, f32) {
         -PI * a * ((PI * f).sin()) * ((PI * y).cos()),
         PI * a * ((PI * f).cos()) * ((PI * y).sin()) * delf_del_x,
     );
-}
-
-fn real_velocity_field(
-    x: f32,
-    y: f32,
-    t: f32,
-    lon_arr: ndarray::ArrayD<f32>,
-    lat_arr: ndarray::ArrayD<f32>,
-    uo: ndarray::ArrayD<f32>,
-    vo: ndarray::ArrayD<f32>,
-) {
 }
 
 fn rk4_advect(mut x: f32, mut y: f32, mut t: f32, t_end: f32, steps: usize) -> (f32, f32) {
@@ -230,6 +221,34 @@ fn generate_initial_particles(amount: i32) -> Vec<Particle> {
     return particles;
 }
 
+fn generate_initial_particles_real(
+    amount: i32,
+    initial_x: f32,
+    final_x: f32,
+    initial_y: f32,
+    final_y: f32,
+) -> Vec<Particle> {
+    let mut particles = vec![Particle::default(); amount as usize];
+
+    let mut increment_x = 0.0;
+    let mut increment_y = 0.0;
+
+    let distance_between_particles =
+        ((final_x - initial_x) * (final_y - initial_y) / amount as f32).sqrt();
+
+    for particle in &mut particles {
+        particle.x = initial_x + increment_x as f32;
+        increment_x += distance_between_particles;
+        particle.y = initial_y + increment_y as f32;
+        if initial_x + increment_x > final_x {
+            increment_x = 0.0;
+            increment_y += distance_between_particles;
+        }
+    }
+
+    return particles;
+}
+
 fn turbo_heat_map(t: f32, max: f32) -> (u8, u8, u8) {
     // Clamp t to [0, 1]
     let t = t / max;
@@ -305,12 +324,464 @@ fn latlon_mercator_xy(lat: f32, lon: f32) -> (f32, f32) {
     (x, y)
 }
 
-fn flow_time_linear_interpol(curr: f32, next: f32, tf: f32, dt: f32) -> f32 {
+fn linear_interpol(curr: f32, next: f32, tf: f32, dt: f32) -> f32 {
     let dy = next - curr;
     let dx = tf;
     let a = dy / dx;
 
     return a * dt + curr;
+}
+
+fn bilinear_interpol(
+    delta_pos: (f32, f32),
+    delta_final: (f32, f32),
+    top_left: f32,
+    top_right: f32,
+    bottom_left: f32,
+    bottom_right: f32,
+) -> (f32) {
+    let cima = linear_interpol(top_left, top_right, delta_final.0, delta_pos.0);
+    let baixo = linear_interpol(bottom_left, bottom_right, delta_final.0, delta_pos.0);
+
+    let interpol = linear_interpol(cima, baixo, delta_final.1, delta_pos.1);
+
+    interpol
+}
+
+fn real_velocity_field(
+    i: usize,
+    j: usize,
+    vo_arr: &ndarray::ArrayD<f32>,
+    uo_arr: &ndarray::ArrayD<f32>,
+    mercator_grid: &Vec<Vec<(f32, f32)>>,
+    current_time: f32,
+    amount_of_time_samples: usize,
+    particle_d: (f32, f32),
+    mercator_grid_d: (f32, f32),
+) -> (f32, f32) {
+    if i == (mercator_grid.len() - 1) && j != (mercator_grid[0].len() - 1) {
+        //lateral inferior (linear simples)
+
+        let vo_0 = linear_interpol(
+            vo_arr[[(current_time as usize) % amount_of_time_samples, 0, i, j]],
+            vo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i,
+                j,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+
+        let uo_0 = linear_interpol(
+            uo_arr[[(current_time as usize) % amount_of_time_samples, 0, i, j]],
+            uo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i,
+                j,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+
+        let vo_1 = linear_interpol(
+            vo_arr[[
+                (current_time as usize) % amount_of_time_samples,
+                0,
+                i,
+                j + 1,
+            ]],
+            vo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i,
+                j + 1,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+
+        let uo_1 = linear_interpol(
+            uo_arr[[
+                (current_time as usize) % amount_of_time_samples,
+                0,
+                i,
+                j + 1,
+            ]],
+            uo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i,
+                j + 1,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+
+        let interpol_uo = linear_interpol(uo_0, uo_1, mercator_grid_d.0, particle_d.0);
+        let interpol_vo = linear_interpol(vo_0, vo_1, mercator_grid_d.0, particle_d.0);
+
+        (interpol_uo, interpol_vo)
+    } else if j == (mercator_grid[0].len() - 1) && i != (mercator_grid.len() - 1) {
+        //lateral direita (linear simples)
+        let vo_0 = linear_interpol(
+            vo_arr[[(current_time as usize) % amount_of_time_samples, 0, i, j]],
+            vo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i,
+                j,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+
+        let uo_0 = linear_interpol(
+            uo_arr[[(current_time as usize) % amount_of_time_samples, 0, i, j]],
+            uo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i,
+                j,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+
+        let vo_1 = linear_interpol(
+            vo_arr[[
+                (current_time as usize) % amount_of_time_samples,
+                0,
+                i + 1,
+                j,
+            ]],
+            vo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i + 1,
+                j,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+
+        let uo_1 = linear_interpol(
+            uo_arr[[
+                (current_time as usize) % amount_of_time_samples,
+                0,
+                i + 1,
+                j,
+            ]],
+            uo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i + 1,
+                j,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+
+        let interpol_uo = linear_interpol(uo_0, uo_1, mercator_grid_d.1, particle_d.1);
+        let interpol_vo = linear_interpol(vo_0, vo_1, mercator_grid_d.1, particle_d.1);
+
+        (interpol_uo, interpol_vo)
+    } else if i == (mercator_grid.len() - 1) && j == (mercator_grid[0].len() - 1) {
+        //diagonal inferior direita (apenas esse valor)
+        let vo_0 = linear_interpol(
+            vo_arr[[(current_time as usize) % amount_of_time_samples, 0, i, j]],
+            vo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i,
+                j,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+
+        let uo_0 = linear_interpol(
+            uo_arr[[(current_time as usize) % amount_of_time_samples, 0, i, j]],
+            uo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i,
+                j,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+        (uo_0, vo_0)
+    } else {
+        //bilinear
+
+        let vo_0 = linear_interpol(
+            vo_arr[[(current_time as usize) % amount_of_time_samples, 0, i, j]],
+            vo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i,
+                j,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+
+        let uo_0 = linear_interpol(
+            uo_arr[[(current_time as usize) % amount_of_time_samples, 0, i, j]],
+            uo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i,
+                j,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+
+        let vo_1 = linear_interpol(
+            vo_arr[[
+                (current_time as usize) % amount_of_time_samples,
+                0,
+                i,
+                j + 1,
+            ]],
+            vo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i,
+                j + 1,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+
+        let uo_1 = linear_interpol(
+            uo_arr[[
+                (current_time as usize) % amount_of_time_samples,
+                0,
+                i,
+                j + 1,
+            ]],
+            uo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i,
+                j + 1,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+
+        let vo_2 = linear_interpol(
+            vo_arr[[
+                (current_time as usize) % amount_of_time_samples,
+                0,
+                i + 1,
+                j,
+            ]],
+            vo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i + 1,
+                j,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+
+        let uo_2 = linear_interpol(
+            uo_arr[[
+                (current_time as usize) % amount_of_time_samples,
+                0,
+                i + 1,
+                j,
+            ]],
+            uo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i + 1,
+                j,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+
+        let vo_3 = linear_interpol(
+            vo_arr[[
+                (current_time as usize) % amount_of_time_samples,
+                0,
+                i + 1,
+                j + 1,
+            ]],
+            vo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i + 1,
+                j + 1,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+
+        let uo_3 = linear_interpol(
+            uo_arr[[
+                (current_time as usize) % amount_of_time_samples,
+                0,
+                i + 1,
+                j + 1,
+            ]],
+            uo_arr[[
+                (current_time as usize + 1) % amount_of_time_samples,
+                0,
+                i + 1,
+                j + 1,
+            ]],
+            TIME_BETWEEN_SAMPLES,
+            current_time % 1.0,
+        );
+
+        let uo = bilinear_interpol(
+            (particle_d.0, particle_d.1),
+            (mercator_grid_d.0, mercator_grid_d.1),
+            uo_0,
+            uo_1,
+            uo_2,
+            uo_3,
+        );
+        let vo = bilinear_interpol(
+            (particle_d.0, particle_d.1),
+            (mercator_grid_d.0, mercator_grid_d.1),
+            vo_0,
+            vo_1,
+            vo_2,
+            vo_3,
+        );
+
+        (uo, vo)
+    }
+}
+
+fn rk4_advect_real(mut pos: (f32, f32), mut t: f32, t_end: f32, steps: usize, mercator_grid: &Vec<Vec<(f32, f32)>>, uo_arr: &ndarray::ArrayD<f32>, vo_arr: &ndarray::ArrayD<f32>, mercator_grid_d: (f32, f32), amount_of_time_samples: usize) -> (f32, f32) {
+    if steps == 0 || (t_end - t).abs() < 1e-6 {
+        return pos;
+    }
+    let dt = (t_end - t) / steps as f32;
+
+    for _ in 0..steps {
+
+        let i1 = ((pos.1 - mercator_grid[0][0].1)
+            .div_euclid(mercator_grid_d.1))
+        .clamp(0.0, (mercator_grid.len() - 1) as f32) as usize;
+        let j1 = ((pos.0 - mercator_grid[0][0].0)
+            .div_euclid(mercator_grid_d.0))
+        .clamp(0.0, (mercator_grid[0].len() - 1) as f32) as usize;
+
+        let particle_dx1 =
+            pos.0 - (mercator_grid[i1][j1].0);
+        let particle_dy1 =
+            pos.1 - (mercator_grid[i1][j1].1);
+
+        let k1 = real_velocity_field(
+            i1,
+            j1,
+            vo_arr,
+            uo_arr,
+            &mercator_grid,
+            t,
+            amount_of_time_samples,
+            (particle_dx1, particle_dy1),
+            (mercator_grid_d.0, mercator_grid_d.1),
+        );
+
+        let pos_k2 = (pos.0 + 0.5 * dt * k1.0 * 86400.0, pos.1 + 0.5 * dt * k1.1 * 86400.0);
+
+        let i2 = ((pos_k2.1 - mercator_grid[0][0].1)
+            .div_euclid(mercator_grid_d.1))
+        .clamp(0.0, (mercator_grid.len() - 1) as f32) as usize;
+        let j2 = ((pos_k2.0 - mercator_grid[0][0].0)
+            .div_euclid(mercator_grid_d.0))
+        .clamp(0.0, (mercator_grid[0].len() - 1) as f32) as usize;
+
+        let particle_dx2 =
+            pos_k2.0 - (mercator_grid[i2][j2].0);
+        let particle_dy2 =
+            pos_k2.1 - (mercator_grid[i2][j2].1);
+
+        let k2 = real_velocity_field(
+            i2,
+            j2,
+            vo_arr,
+            uo_arr,
+            &mercator_grid,
+            t + 0.5 * dt,
+            amount_of_time_samples,
+            (particle_dx2, particle_dy2),
+            (mercator_grid_d.0, mercator_grid_d.1),
+        );
+
+        let pos_k3 = (pos.0 + 0.5 * dt * k2.0 * 86400.0, pos.1 + 0.5 * dt * k2.1 * 86400.0);
+
+        let i3 = ((pos_k3.1 - mercator_grid[0][0].1)
+            .div_euclid(mercator_grid_d.1))
+        .clamp(0.0, (mercator_grid.len() - 1) as f32) as usize;
+        let j3 = ((pos_k3.0 - mercator_grid[0][0].0)
+            .div_euclid(mercator_grid_d.0))
+        .clamp(0.0, (mercator_grid[0].len() - 1) as f32) as usize;
+
+        let particle_dx3 =
+            pos_k3.0 - (mercator_grid[i3][j3].0);
+        let particle_dy3 =
+            pos_k3.1 - (mercator_grid[i3][j3].1);
+
+        let k3 = real_velocity_field(
+            i3,
+            j3,
+            vo_arr,
+            uo_arr,
+            &mercator_grid,
+            t + 0.5 * dt,
+            amount_of_time_samples,
+            (particle_dx3, particle_dy3),
+            (mercator_grid_d.0, mercator_grid_d.1),
+        );
+
+        let pos_k4 = (pos.0 + dt * k3.0 * 86400.0, pos.1 + dt * k3.1 * 86400.0);
+
+        let i4 = ((pos_k4.1 - mercator_grid[0][0].1)
+            .div_euclid(mercator_grid_d.1))
+        .clamp(0.0, (mercator_grid.len() - 1) as f32) as usize;
+        let j4 = ((pos_k4.0 - mercator_grid[0][0].0)
+            .div_euclid(mercator_grid_d.0))
+        .clamp(0.0, (mercator_grid[0].len() - 1) as f32) as usize;
+
+        let particle_dx4 =
+            pos_k4.0 - (mercator_grid[i4][j4].0);
+        let particle_dy4 =
+            pos_k4.1 - (mercator_grid[i4][j4].1);
+
+        let k4 = real_velocity_field(
+            i4,
+            j4,
+            vo_arr,
+            uo_arr,
+            &mercator_grid,
+            t + dt,
+            amount_of_time_samples,
+            (particle_dx4, particle_dy4),
+            (mercator_grid_d.0, mercator_grid_d.1),
+        );
+
+        pos.0 += (dt / 6.0) * (k1.0 + 2.0 * k2.0 + 2.0 * k3.0 + k4.0) * 86400.0;
+        pos.1 += (dt / 6.0) * (k1.1 + 2.0 * k2.1 + 2.0 * k3.1 + k4.1) * 86400.0; // segundos em um dia
+        
+        t += dt;
+
+    }
+
+    pos
 }
 
 impl ApplicationHandler for App {
@@ -374,7 +845,7 @@ impl ApplicationHandler for App {
 
         let mut cached_img_ids: Vec<ImageId> = vec![];
 
-        let file = NcFile::open("cmems_mod_glo_phy-cur_anfc_0.083deg_P1D-m_1797782884241.nc")
+        let file = NcFile::open("cmems_mod_glo_phy-cur_anfc_0.083deg_P1D-m_1797806101878.nc")
             .expect("não foi possível abrir o arquivo .nc");
 
         println!("Format: {:?}", file.format());
@@ -528,9 +999,9 @@ impl ApplicationHandler for App {
         }
 
         let (first_x, first_y) = mercator_grid[0][0];
-        let (last_x, _) = mercator_grid[mercator_grid.len()-1][mercator_grid[0].len()-1];
+        let (last_x, last_y) = mercator_grid[mercator_grid.len() - 1][mercator_grid[0].len() - 1];
 
-        let zoom_scale = (200.0 - DISPLAY_WIDTH)/(first_x - last_x);
+        let zoom_scale = (200.0 - DISPLAY_WIDTH) / (first_x - last_x);
         let display_offset_x = 100.0 - first_x * zoom_scale;
         let display_offset_y = 20.0 - first_y * zoom_scale;
 
@@ -545,10 +1016,17 @@ impl ApplicationHandler for App {
             color: 0,
             is_dragging: false,
             last_mouse_pos: (0.0, 0.0),
+            mouse_pos: (0.0, 0.0),
             zoom: zoom_scale,
             offset_x: display_offset_x,
             offset_y: display_offset_y,
-            particles: generate_initial_particles(AMOUNT_OF_PARTICLES),
+            particles: generate_initial_particles_real(
+                AMOUNT_OF_PARTICLES,
+                first_x,
+                last_x,
+                first_y,
+                last_y,
+            ),
             barrier_particles: barrier_particles,
             ftle_cells_imgs: cached_img_ids,
             current_time: BARRIER_INSTANT,
@@ -604,9 +1082,10 @@ impl ApplicationHandler for App {
             //TODO: melhorar visualização para outros datasets, adicionar interpolação bilinear para o flow map, depois testar com partículas e finalmente o projeto inteiro com data real
             //TODO: também tentar ver paralelizar código na GPU: seria beeeem interessante
             //TODO: é algo que poderia inclusive ser contemplado no progress report da IC
-
             WindowEvent::CursorMoved { position, .. } => {
                 let current_pos = (position.x as f32, position.y as f32);
+
+                state.mouse_pos = current_pos;
 
                 if state.is_dragging {
                     let dx = current_pos.0 - state.last_mouse_pos.0;
@@ -638,6 +1117,7 @@ impl ApplicationHandler for App {
             }
             WindowEvent::RedrawRequested => {
                 let dt = TIME_BETWEEN_SAMPLES;
+                let amount_of_time_samples = state.time_arr.len();
 
                 let size = state.window.inner_size();
                 let scale = state.window.scale_factor() as f32;
@@ -705,47 +1185,120 @@ impl ApplicationHandler for App {
                         ); // RK4
                     }
                 } else {
-                    for (i, _) in state.lat_arr.iter().enumerate() {
-                        for (j, _) in state.lon_arr.iter().enumerate() {
-                            let mut lat_long_points = Path::new();
+                    let mercator_grid_dx =
+                        (state.mercator_grid[0][1].0 - state.mercator_grid[0][0].0) * state.zoom;
+                    let mercator_grid_dy =
+                        (state.mercator_grid[1][0].1 - state.mercator_grid[0][0].1) * state.zoom;
 
-                            let (x, y) = state.mercator_grid[i][j];
-                            let cx = x * state.zoom + state.offset_x;
-                            let cy = y * state.zoom + state.offset_y;
+                    let mercator_grid_dx_phys =
+                        state.mercator_grid[0][1].0 - state.mercator_grid[0][0].0;
+                    let mercator_grid_dy_phys =
+                        state.mercator_grid[1][0].1 - state.mercator_grid[0][0].1;
 
-                            lat_long_points.rect(cx, cy, 10.0, 10.0);
+                    if SHOW_REAL_FLOW {
+                        for (i, _) in state.lat_arr.iter().enumerate() {
+                            for (j, _) in state.lon_arr.iter().enumerate() {
+                                let mut lat_long_points = Path::new();
 
-                            let vo =
-                                state.vo_arr[[(state.current_time as usize) % 31, 0, i, j]] * 100.0;
+                                let (x, y) = state.mercator_grid[i][j];
+                                let cx = x * state.zoom + state.offset_x;
+                                let cy = y * state.zoom + state.offset_y;
 
-                            let next_vo = state.vo_arr
-                                [[(state.current_time as usize + 1) % 31, 0, i, j]]
-                                * 100.0;
+                                lat_long_points.rect(cx, cy, mercator_grid_dx, mercator_grid_dy);
 
-                            // let uo =
-                            //     state.uo_arr[[(state.current_time as usize) % 31, 0, i, j]] * 100.0;
+                                let vo = state.vo_arr[[
+                                    (state.current_time as usize) % amount_of_time_samples,
+                                    0,
+                                    i,
+                                    j,
+                                ]] * 100.0;
 
-                            // let next_uo = state.uo_arr
-                            //     [[(state.current_time as usize + 1) % 31, 0, i, j]]
-                            //     * 100.0;
+                                let next_vo = state.vo_arr[[
+                                    (state.current_time as usize + 1) % amount_of_time_samples,
+                                    0,
+                                    i,
+                                    j,
+                                ]] * 100.0;
 
-                            let draw_val = flow_time_linear_interpol(
-                                vo,
-                                next_vo,
-                                1.0,
-                                state.current_time % 1.0,
-                            );
+                                // let uo =
+                                //     state.uo_arr[[(state.current_time as usize) % amount_of_time_samples, 0, i, j]] * 100.0;
 
-                            let mut stroke_paint: Paint = if draw_val > 0.0 {
-                                Paint::color(Color::rgb(0, draw_val as u8, 0))
-                            } else {
-                                Paint::color(Color::rgb((draw_val * (-1.0)) as u8, 0, 0))
-                            };
+                                // let next_uo = state.uo_arr
+                                //     [[(state.current_time as usize + 1) % amount_of_time_samples, 0, i, j]]
+                                //     * 100.0;
 
-                            stroke_paint.set_line_width(5.0);
-                            state.canvas.fill_path(&mut lat_long_points, &stroke_paint);
+                                let draw_val = linear_interpol(
+                                    vo,
+                                    next_vo,
+                                    TIME_BETWEEN_SAMPLES,
+                                    state.current_time % 1.0,
+                                );
+
+                                let stroke_paint: Paint = if draw_val > 0.0 {
+                                    Paint::color(Color::rgb(0, draw_val as u8, 0))
+                                } else {
+                                    Paint::color(Color::rgb((draw_val * (-1.0)) as u8, 0, 0))
+                                };
+                                state.canvas.fill_path(&mut lat_long_points, &stroke_paint);
+                            }
                         }
                     }
+
+                    let mut part = Path::new();
+                    for particle in &mut state.particles {
+                        part.rect(
+                            particle.x * state.zoom + state.offset_x,
+                            particle.y * state.zoom + state.offset_y,
+                            2.0,
+                            2.0,
+                        );
+                        // let mut stroke_paint = Paint::color(Color::rgb((particle.x / 2.0 * 255.0) as u8, (particle.y / 1.0 * 255.0) as u8, 125));
+                        
+                        (particle.x, particle.y) = rk4_advect_real(
+                            (particle.x, particle.y),
+                            state.current_time,
+                            state.current_time + dt,
+                            5,
+                            &state.mercator_grid,
+                            &state.uo_arr,
+                            &state.vo_arr,
+                            (mercator_grid_dx_phys, mercator_grid_dy_phys),
+                            amount_of_time_samples
+                        ); // RK4
+                    }
+                    let paint = Paint::color(Color::rgb(255, 255, 255));
+                    state.canvas.fill_path(&mut part, &paint);
+
+                    // let i = ((state.mouse_pos.1
+                    //     - state.mercator_grid[0][0].1 * state.zoom
+                    //     - state.offset_y)
+                    //     .div_euclid(mercator_grid_dy))
+                    // .clamp(0.0, (state.mercator_grid.len() - 1) as f32)
+                    //     as usize;
+                    // let j = ((state.mouse_pos.0
+                    //     - state.mercator_grid[0][0].0 * state.zoom
+                    //     - state.offset_x)
+                    //     .div_euclid(mercator_grid_dx))
+                    // .clamp(0.0, (state.mercator_grid[0].len() - 1) as f32)
+                    //     as usize;
+
+                    // let particle_dx = state.mouse_pos.0
+                    //     - (state.mercator_grid[i][j].0 * state.zoom + state.offset_x);
+                    // let particle_dy = state.mouse_pos.1
+                    //     - (state.mercator_grid[i][j].1 * state.zoom + state.offset_y);
+
+                    // let particle_velocity = real_velocity_field(
+                    //     i,
+                    //     j,
+                    //     &state.vo_arr,
+                    //     &state.uo_arr,
+                    //     &state.mercator_grid,
+                    //     state.current_time,
+                    //     amount_of_time_samples,
+                    //     (particle_dx, particle_dy),
+                    //     (mercator_grid_dx, mercator_grid_dy),
+                    // );
+
                 }
                 if SHOW_REAL_MATERIAL_BARRIER {
                     for barrier_particle in &mut state.barrier_particles {
