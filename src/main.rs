@@ -30,7 +30,7 @@ const DISPLAY_HEIGHT: f32 = 300.0 / 150.0 * 250.0;
 const FTLE_DISPLAY_COLOR_MAX: f32 = 0.5;
 
 //particle settings
-const AMOUNT_OF_PARTICLES: i32 = 100000;
+const AMOUNT_OF_PARTICLES: i32 = 0;
 const CENTER_SPAWN_X: f32 = 1.0;
 const X_AMPLITUDE: f32 = 1.0;
 const CENTER_SPAWN_Y: f32 = 0.5;
@@ -44,15 +44,16 @@ const GRID_CALC_TF: f32 = 10.0;
 
 const DYNAMIC_FTLE: bool = true;
 const SHOW_FTLE_HEATMAP: bool = true;
-const SHOW_REAL_MATERIAL_BARRIER: bool = true;
+const SHOW_REAL_MATERIAL_BARRIER: bool = false;
 const BARRIER_INSTANT: f32 = 0.0;
 const BARRIER_TOLERANCE: f32 = 0.8;
 
-const FTLE_PERIOD: f32 = 10.0; //depende da função fluxo que estamos utilizando
-const TIME_PER_FTLE: f32 = 1.0;
+const FTLE_PERIOD: f32 = 20.0; //depende da função fluxo que estamos utilizando
+const TIME_PER_FTLE: f32 = 0.2;
 
 //simulation settings
 const TIME_BETWEEN_SAMPLES: f32 = 1.0; //EM DIAS (CHECAR O DATASET)
+const ANIMATION_DT: f32 = 0.05;        // quanto tempo (em dias) avança por frame
 
 const USE_REAL_DATA: bool = true;
 const SHOW_REAL_FLOW: bool = false;
@@ -156,6 +157,75 @@ fn deformation_gradient(x0: f32, y0: f32, t0: f32, t: f32) -> [f32; 4] {
     let (px_minus, py_minus) = rk4_advect(x0 - delta, y0, t0, t, steps); //-delta no x
     let (qx_plus, qy_plus) = rk4_advect(x0, y0 + delta, t0, t, steps); //+delta no y
     let (qx_minus, qy_minus) = rk4_advect(x0, y0 - delta, t0, t, steps); //-delta no y
+
+    let two_delta = 2.0 * delta;
+
+    [
+        (px_plus - px_minus) / two_delta, // dF1/dx0
+        (qx_plus - qx_minus) / two_delta, // dF1/dy0
+        (py_plus - py_minus) / two_delta, // dF2/dx0
+        (qy_plus - qy_minus) / two_delta, // dF2/dy0
+    ]
+}
+
+fn real_deformation_gradient(
+    x0: f32,
+    y0: f32,
+    t0: f32,
+    t: f32,
+    mercator_grid: &Vec<Vec<(f32, f32)>>,
+    uo_arr: &ndarray::ArrayD<f32>,
+    vo_arr: &ndarray::ArrayD<f32>,
+    mercator_grid_d: (f32, f32),
+    amount_of_time_samples: usize,
+) -> [f32; 4] {
+    let delta = (mercator_grid_d.0 * 0.1).abs().max(100.0);
+    let steps = ((t - t0).abs() * 20.0).max(10.0) as usize;
+
+    let (px_plus, py_plus) = rk4_advect_real(
+        (x0 + delta, y0),
+        t0,
+        t,
+        steps,
+        mercator_grid,
+        uo_arr,
+        vo_arr,
+        mercator_grid_d,
+        amount_of_time_samples,
+    ); //+delta no x
+    let (px_minus, py_minus) = rk4_advect_real(
+        (x0 - delta, y0),
+        t0,
+        t,
+        steps,
+        mercator_grid,
+        uo_arr,
+        vo_arr,
+        mercator_grid_d,
+        amount_of_time_samples,
+    ); //-delta no x
+    let (qx_plus, qy_plus) = rk4_advect_real(
+        (x0, y0 + delta),
+        t0,
+        t,
+        steps,
+        mercator_grid,
+        uo_arr,
+        vo_arr,
+        mercator_grid_d,
+        amount_of_time_samples,
+    ); //+delta no y
+    let (qx_minus, qy_minus) = rk4_advect_real(
+        (x0, y0 - delta),
+        t0,
+        t,
+        steps,
+        mercator_grid,
+        uo_arr,
+        vo_arr,
+        mercator_grid_d,
+        amount_of_time_samples,
+    ); //-delta no y
 
     let two_delta = 2.0 * delta;
 
@@ -301,6 +371,77 @@ fn precompute_ftle_grid(t0: f32, t_f: f32, calc_barrier: bool) -> (Vec<FtleCell>
                 screen_y: y * ZOOM_SCALE + DISPLAY_OFFSET_Y,
                 cell_w: dx * ZOOM_SCALE,
                 cell_h: dy * ZOOM_SCALE,
+                color: turbo_heat_map(ftle, FTLE_DISPLAY_COLOR_MAX),
+            };
+
+            if calc_barrier
+                && SHOW_REAL_MATERIAL_BARRIER
+                && ftle > FTLE_DISPLAY_COLOR_MAX * BARRIER_TOLERANCE
+            {
+                barrier_particles.push(Particle { x, y });
+            }
+        }
+    }
+    (cells, barrier_particles)
+}
+
+fn precompute_real_ftle_grid(
+    t0: f32,
+    t_f: f32,
+    calc_barrier: bool,
+    mercator_grid: &Vec<Vec<(f32, f32)>>,
+    uo_arr: &ndarray::ArrayD<f32>,
+    vo_arr: &ndarray::ArrayD<f32>,
+    mercator_grid_d: (f32, f32),
+    amount_of_time_samples: usize,
+    zoom: f32,
+    offset_x: f32,
+    offset_y: f32,
+) -> (Vec<FtleCell>, Vec<Particle>) {
+    
+    let (x_min, y_min) = mercator_grid[0][0];
+    let (x_max, y_max) = mercator_grid[mercator_grid.len() - 1][mercator_grid[0].len() - 1];
+
+    let dx = (x_max - x_min) / GRID_COLS as f32;
+    let dy = (y_max - y_min) / GRID_ROWS as f32;
+
+    let mut cells = vec![
+        FtleCell {
+            screen_x: 0.0,
+            screen_y: 0.0,
+            cell_w: 0.0,
+            cell_h: 0.0,
+            color: (0, 0, 0)
+        };
+        (GRID_ROWS * GRID_COLS) as usize
+    ];
+
+    let mut barrier_particles = Vec::new();
+
+    for row in 0..GRID_ROWS as i32 {
+        let y = y_min + (row as f32 + 0.5) * dy;
+        for col in 0..GRID_COLS as i32 {
+            let x = x_min + (col as f32 + 0.5) * dx;
+
+            let grad = real_deformation_gradient(
+                x,
+                y,
+                t0,
+                t_f,
+                mercator_grid,
+                uo_arr,
+                vo_arr,
+                mercator_grid_d,
+                amount_of_time_samples,
+            );
+            let cg = cauchy_green_tensor(grad);
+            let ftle = compute_ftle(cg, t_f - t0);
+
+            cells[(row * GRID_COLS as i32 + col) as usize] = FtleCell {
+                screen_x: x * zoom + offset_x,
+                screen_y: y * zoom + offset_y,
+                cell_w: dx * zoom,
+                cell_h: dy * zoom,
                 color: turbo_heat_map(ftle, FTLE_DISPLAY_COLOR_MAX),
             };
 
@@ -664,25 +805,30 @@ fn real_velocity_field(
     }
 }
 
-fn rk4_advect_real(mut pos: (f32, f32), mut t: f32, t_end: f32, steps: usize, mercator_grid: &Vec<Vec<(f32, f32)>>, uo_arr: &ndarray::ArrayD<f32>, vo_arr: &ndarray::ArrayD<f32>, mercator_grid_d: (f32, f32), amount_of_time_samples: usize) -> (f32, f32) {
+fn rk4_advect_real(
+    mut pos: (f32, f32),
+    mut t: f32,
+    t_end: f32,
+    steps: usize,
+    mercator_grid: &Vec<Vec<(f32, f32)>>,
+    uo_arr: &ndarray::ArrayD<f32>,
+    vo_arr: &ndarray::ArrayD<f32>,
+    mercator_grid_d: (f32, f32),
+    amount_of_time_samples: usize,
+) -> (f32, f32) {
     if steps == 0 || (t_end - t).abs() < 1e-6 {
         return pos;
     }
     let dt = (t_end - t) / steps as f32;
 
     for _ in 0..steps {
+        let i1 = ((pos.1 - mercator_grid[0][0].1).div_euclid(mercator_grid_d.1))
+            .clamp(0.0, (mercator_grid.len() - 1) as f32) as usize;
+        let j1 = ((pos.0 - mercator_grid[0][0].0).div_euclid(mercator_grid_d.0))
+            .clamp(0.0, (mercator_grid[0].len() - 1) as f32) as usize;
 
-        let i1 = ((pos.1 - mercator_grid[0][0].1)
-            .div_euclid(mercator_grid_d.1))
-        .clamp(0.0, (mercator_grid.len() - 1) as f32) as usize;
-        let j1 = ((pos.0 - mercator_grid[0][0].0)
-            .div_euclid(mercator_grid_d.0))
-        .clamp(0.0, (mercator_grid[0].len() - 1) as f32) as usize;
-
-        let particle_dx1 =
-            pos.0 - (mercator_grid[i1][j1].0);
-        let particle_dy1 =
-            pos.1 - (mercator_grid[i1][j1].1);
+        let particle_dx1 = pos.0 - (mercator_grid[i1][j1].0);
+        let particle_dy1 = pos.1 - (mercator_grid[i1][j1].1);
 
         let k1 = real_velocity_field(
             i1,
@@ -696,19 +842,18 @@ fn rk4_advect_real(mut pos: (f32, f32), mut t: f32, t_end: f32, steps: usize, me
             (mercator_grid_d.0, mercator_grid_d.1),
         );
 
-        let pos_k2 = (pos.0 + 0.5 * dt * k1.0 * 86400.0, pos.1 + 0.5 * dt * k1.1 * 86400.0);
+        let pos_k2 = (
+            pos.0 + 0.5 * dt * k1.0 * 86400.0,
+            pos.1 + 0.5 * dt * k1.1 * 86400.0,
+        );
 
-        let i2 = ((pos_k2.1 - mercator_grid[0][0].1)
-            .div_euclid(mercator_grid_d.1))
-        .clamp(0.0, (mercator_grid.len() - 1) as f32) as usize;
-        let j2 = ((pos_k2.0 - mercator_grid[0][0].0)
-            .div_euclid(mercator_grid_d.0))
-        .clamp(0.0, (mercator_grid[0].len() - 1) as f32) as usize;
+        let i2 = ((pos_k2.1 - mercator_grid[0][0].1).div_euclid(mercator_grid_d.1))
+            .clamp(0.0, (mercator_grid.len() - 1) as f32) as usize;
+        let j2 = ((pos_k2.0 - mercator_grid[0][0].0).div_euclid(mercator_grid_d.0))
+            .clamp(0.0, (mercator_grid[0].len() - 1) as f32) as usize;
 
-        let particle_dx2 =
-            pos_k2.0 - (mercator_grid[i2][j2].0);
-        let particle_dy2 =
-            pos_k2.1 - (mercator_grid[i2][j2].1);
+        let particle_dx2 = pos_k2.0 - (mercator_grid[i2][j2].0);
+        let particle_dy2 = pos_k2.1 - (mercator_grid[i2][j2].1);
 
         let k2 = real_velocity_field(
             i2,
@@ -722,19 +867,18 @@ fn rk4_advect_real(mut pos: (f32, f32), mut t: f32, t_end: f32, steps: usize, me
             (mercator_grid_d.0, mercator_grid_d.1),
         );
 
-        let pos_k3 = (pos.0 + 0.5 * dt * k2.0 * 86400.0, pos.1 + 0.5 * dt * k2.1 * 86400.0);
+        let pos_k3 = (
+            pos.0 + 0.5 * dt * k2.0 * 86400.0,
+            pos.1 + 0.5 * dt * k2.1 * 86400.0,
+        );
 
-        let i3 = ((pos_k3.1 - mercator_grid[0][0].1)
-            .div_euclid(mercator_grid_d.1))
-        .clamp(0.0, (mercator_grid.len() - 1) as f32) as usize;
-        let j3 = ((pos_k3.0 - mercator_grid[0][0].0)
-            .div_euclid(mercator_grid_d.0))
-        .clamp(0.0, (mercator_grid[0].len() - 1) as f32) as usize;
+        let i3 = ((pos_k3.1 - mercator_grid[0][0].1).div_euclid(mercator_grid_d.1))
+            .clamp(0.0, (mercator_grid.len() - 1) as f32) as usize;
+        let j3 = ((pos_k3.0 - mercator_grid[0][0].0).div_euclid(mercator_grid_d.0))
+            .clamp(0.0, (mercator_grid[0].len() - 1) as f32) as usize;
 
-        let particle_dx3 =
-            pos_k3.0 - (mercator_grid[i3][j3].0);
-        let particle_dy3 =
-            pos_k3.1 - (mercator_grid[i3][j3].1);
+        let particle_dx3 = pos_k3.0 - (mercator_grid[i3][j3].0);
+        let particle_dy3 = pos_k3.1 - (mercator_grid[i3][j3].1);
 
         let k3 = real_velocity_field(
             i3,
@@ -750,17 +894,13 @@ fn rk4_advect_real(mut pos: (f32, f32), mut t: f32, t_end: f32, steps: usize, me
 
         let pos_k4 = (pos.0 + dt * k3.0 * 86400.0, pos.1 + dt * k3.1 * 86400.0);
 
-        let i4 = ((pos_k4.1 - mercator_grid[0][0].1)
-            .div_euclid(mercator_grid_d.1))
-        .clamp(0.0, (mercator_grid.len() - 1) as f32) as usize;
-        let j4 = ((pos_k4.0 - mercator_grid[0][0].0)
-            .div_euclid(mercator_grid_d.0))
-        .clamp(0.0, (mercator_grid[0].len() - 1) as f32) as usize;
+        let i4 = ((pos_k4.1 - mercator_grid[0][0].1).div_euclid(mercator_grid_d.1))
+            .clamp(0.0, (mercator_grid.len() - 1) as f32) as usize;
+        let j4 = ((pos_k4.0 - mercator_grid[0][0].0).div_euclid(mercator_grid_d.0))
+            .clamp(0.0, (mercator_grid[0].len() - 1) as f32) as usize;
 
-        let particle_dx4 =
-            pos_k4.0 - (mercator_grid[i4][j4].0);
-        let particle_dy4 =
-            pos_k4.1 - (mercator_grid[i4][j4].1);
+        let particle_dx4 = pos_k4.0 - (mercator_grid[i4][j4].0);
+        let particle_dy4 = pos_k4.1 - (mercator_grid[i4][j4].1);
 
         let k4 = real_velocity_field(
             i4,
@@ -776,9 +916,8 @@ fn rk4_advect_real(mut pos: (f32, f32), mut t: f32, t_end: f32, steps: usize, me
 
         pos.0 += (dt / 6.0) * (k1.0 + 2.0 * k2.0 + 2.0 * k3.0 + k4.0) * 86400.0;
         pos.1 += (dt / 6.0) * (k1.1 + 2.0 * k2.1 + 2.0 * k3.1 + k4.1) * 86400.0; // segundos em um dia
-        
-        t += dt;
 
+        t += dt;
     }
 
     pos
@@ -845,7 +984,7 @@ impl ApplicationHandler for App {
 
         let mut cached_img_ids: Vec<ImageId> = vec![];
 
-        let file = NcFile::open("cmems_mod_glo_phy-cur_anfc_0.083deg_P1D-m_1797806101878.nc")
+        let file = NcFile::open("cmems_mod_glo_phy-cur_anfc_0.083deg_P1D-m_1797782884241.nc")
             .expect("não foi possível abrir o arquivo .nc");
 
         println!("Format: {:?}", file.format());
@@ -856,130 +995,6 @@ impl ApplicationHandler for App {
             .expect("não foi possível ler as variáveis do arquivo.")
         {
             println!("Variable: {} | Shape: {:?}", var.name(), var.shape());
-        }
-
-        let mut barrier_particles = Vec::new();
-        if !USE_REAL_DATA {
-            if SHOW_FTLE_HEATMAP {
-                if DYNAMIC_FTLE {
-                    let mut every_grid_ftle_cells = vec![
-                        vec![
-                            FtleCell {
-                                screen_x: 0.0,
-                                screen_y: 0.0,
-                                cell_w: 0.0,
-                                cell_h: 0.0,
-                                color: (0, 0, 0)
-                            };
-                            (GRID_ROWS * GRID_COLS) as usize
-                        ];
-                        (FTLE_PERIOD / TIME_PER_FTLE) as usize
-                    ];
-
-                    every_grid_ftle_cells.par_iter_mut().enumerate().for_each(
-                        |(i, ftle_cell_grid)| {
-                            (*ftle_cell_grid, _) = precompute_ftle_grid(
-                                GRID_CALC_T0 + TIME_PER_FTLE * i as f32,
-                                GRID_CALC_TF + TIME_PER_FTLE * i as f32,
-                                false,
-                            );
-                            println!(
-                                "precomputed the {} of {} ftle!",
-                                i,
-                                FTLE_PERIOD / TIME_PER_FTLE
-                            );
-                        },
-                    );
-
-                    for i in 0..(FTLE_PERIOD / TIME_PER_FTLE) as i32 {
-                        let cache_image_id = canvas
-                            .create_image_empty(
-                                cache_width,
-                                cache_height,
-                                femtovg::PixelFormat::Rgba8,
-                                ImageFlags::empty(), // or ImageFlags::empty()
-                            )
-                            .expect("Failed to create offscreen image");
-
-                        // 1. Direct drawing to the off-screen image
-                        canvas.set_render_target(RenderTarget::Image(cache_image_id));
-
-                        // 2. Clear the target
-                        canvas.clear_rect(
-                            0,
-                            0,
-                            cache_width as u32,
-                            cache_height as u32,
-                            femtovg::Color::rgba(0, 0, 0, 0),
-                        );
-
-                        // 3. Draw ftle static squares
-
-                        let ftle_cells = &every_grid_ftle_cells[i as usize];
-
-                        for ftle_cell in ftle_cells {
-                            let mut square = Path::new();
-                            square.rect(
-                                ftle_cell.screen_x,
-                                ftle_cell.screen_y,
-                                ftle_cell.cell_w,
-                                ftle_cell.cell_h,
-                            );
-                            let rgb_values = ftle_cell.color;
-                            let stroke_paint =
-                                Paint::color(Color::rgb(rgb_values.0, rgb_values.1, rgb_values.2));
-                            canvas.fill_path(&square, &stroke_paint);
-                        }
-                        cached_img_ids.push(cache_image_id);
-                        println!(
-                            "ftle image {} of {} calculated!",
-                            i + 1,
-                            FTLE_PERIOD as f32 / TIME_PER_FTLE
-                        );
-                    }
-                } else {
-                    let cache_image_id = canvas
-                        .create_image_empty(
-                            cache_width,
-                            cache_height,
-                            femtovg::PixelFormat::Rgba8,
-                            ImageFlags::empty(), // or ImageFlags::empty()
-                        )
-                        .expect("Failed to create offscreen image");
-
-                    // 1. Direct drawing to the off-screen image
-                    canvas.set_render_target(RenderTarget::Image(cache_image_id));
-
-                    // 2. Clear the target
-                    canvas.clear_rect(
-                        0,
-                        0,
-                        cache_width as u32,
-                        cache_height as u32,
-                        femtovg::Color::rgba(0, 0, 0, 0),
-                    );
-
-                    // 3. Draw ftle static squares
-
-                    let (ftle_cells, _) = precompute_ftle_grid(GRID_CALC_T0, GRID_CALC_TF, false);
-
-                    for ftle_cell in ftle_cells {
-                        let mut square = Path::new();
-                        square.rect(
-                            ftle_cell.screen_x,
-                            ftle_cell.screen_y,
-                            ftle_cell.cell_w,
-                            ftle_cell.cell_h,
-                        );
-                        let rgb_values = ftle_cell.color;
-                        let stroke_paint =
-                            Paint::color(Color::rgb(rgb_values.0, rgb_values.1, rgb_values.2));
-                        canvas.fill_path(&square, &stroke_paint);
-                    }
-                    cached_img_ids.push(cache_image_id);
-                }
-            }
-            (_, barrier_particles) = precompute_ftle_grid(BARRIER_INSTANT, GRID_CALC_TF, true);
         }
 
         let lat_arr = file
@@ -1004,6 +1019,198 @@ impl ApplicationHandler for App {
         let zoom_scale = (200.0 - DISPLAY_WIDTH) / (first_x - last_x);
         let display_offset_x = 100.0 - first_x * zoom_scale;
         let display_offset_y = 20.0 - first_y * zoom_scale;
+
+        let time_arr = file
+            .read_variable("time")
+            .expect("não foi possível acessar a variável 'time'");
+        let depth_arr = file
+            .read_variable("depth")
+            .expect("não foi possível acessar a variável 'depth'");
+
+        let uo_arr = file
+            .read_variable("uo")
+            .expect("não foi possível acessar a variável 'uo'");
+        let vo_arr = file
+            .read_variable("vo")
+            .expect("não foi possível acessar a variável 'vo'");
+
+        let mercator_grid_dx_phys = mercator_grid[0][1].0 - mercator_grid[0][0].0;
+        let mercator_grid_dy_phys = mercator_grid[1][0].1 - mercator_grid[0][0].1;
+
+        let amount_of_time_samples = time_arr.len();
+
+        let mut barrier_particles = Vec::new();
+
+        if SHOW_FTLE_HEATMAP {
+            if DYNAMIC_FTLE {
+                let mut every_grid_ftle_cells = vec![
+                    vec![
+                        FtleCell {
+                            screen_x: 0.0,
+                            screen_y: 0.0,
+                            cell_w: 0.0,
+                            cell_h: 0.0,
+                            color: (0, 0, 0)
+                        };
+                        (GRID_ROWS * GRID_COLS) as usize
+                    ];
+                    (FTLE_PERIOD / TIME_PER_FTLE) as usize
+                ];
+
+                every_grid_ftle_cells
+                    .par_iter_mut()
+                    .enumerate()
+                    .for_each(|(i, ftle_cell_grid)| {
+                        (*ftle_cell_grid, _) = if !USE_REAL_DATA {
+                            precompute_ftle_grid(
+                                GRID_CALC_T0 + TIME_PER_FTLE * i as f32,
+                                GRID_CALC_TF + TIME_PER_FTLE * i as f32,
+                                false,
+                            )
+                        } else {
+                            precompute_real_ftle_grid(
+                                GRID_CALC_T0 + TIME_PER_FTLE * i as f32,
+                                GRID_CALC_TF + TIME_PER_FTLE * i as f32,
+                                false,
+                                &mercator_grid,
+                                &uo_arr,
+                                &vo_arr,
+                                (mercator_grid_dx_phys, mercator_grid_dy_phys),
+                                amount_of_time_samples,
+                                zoom_scale,
+                                display_offset_x,
+                                display_offset_y,
+                            )
+                        };
+                        println!(
+                            "precomputed the {} of {} ftle!",
+                            i,
+                            FTLE_PERIOD / TIME_PER_FTLE
+                        );
+                    });
+
+                for i in 0..(FTLE_PERIOD / TIME_PER_FTLE) as i32 {
+                    let cache_image_id = canvas
+                        .create_image_empty(
+                            cache_width,
+                            cache_height,
+                            femtovg::PixelFormat::Rgba8,
+                            ImageFlags::empty(), // or ImageFlags::empty()
+                        )
+                        .expect("Failed to create offscreen image");
+
+                    // 1. Direct drawing to the off-screen image
+                    canvas.set_render_target(RenderTarget::Image(cache_image_id));
+
+                    // 2. Clear the target
+                    canvas.clear_rect(
+                        0,
+                        0,
+                        cache_width as u32,
+                        cache_height as u32,
+                        femtovg::Color::rgba(0, 0, 0, 0),
+                    );
+
+                    // 3. Draw ftle static squares
+
+                    let ftle_cells = &every_grid_ftle_cells[i as usize];
+
+                    for ftle_cell in ftle_cells {
+                        let mut square = Path::new();
+                        square.rect(
+                            ftle_cell.screen_x,
+                            ftle_cell.screen_y,
+                            ftle_cell.cell_w,
+                            ftle_cell.cell_h,
+                        );
+                        let rgb_values = ftle_cell.color;
+                        let stroke_paint =
+                            Paint::color(Color::rgb(rgb_values.0, rgb_values.1, rgb_values.2));
+                        canvas.fill_path(&square, &stroke_paint);
+                    }
+                    cached_img_ids.push(cache_image_id);
+                    println!(
+                        "ftle image {} of {} calculated!",
+                        i + 1,
+                        FTLE_PERIOD as f32 / TIME_PER_FTLE
+                    );
+                }
+            } else {
+                let cache_image_id = canvas
+                    .create_image_empty(
+                        cache_width,
+                        cache_height,
+                        femtovg::PixelFormat::Rgba8,
+                        ImageFlags::empty(), // or ImageFlags::empty()
+                    )
+                    .expect("Failed to create offscreen image");
+
+                // 1. Direct drawing to the off-screen image
+                canvas.set_render_target(RenderTarget::Image(cache_image_id));
+
+                // 2. Clear the target
+                canvas.clear_rect(
+                    0,
+                    0,
+                    cache_width as u32,
+                    cache_height as u32,
+                    femtovg::Color::rgba(0, 0, 0, 0),
+                );
+
+                // 3. Draw ftle static squares
+
+                let (ftle_cells, _) = if !USE_REAL_DATA {
+                    precompute_ftle_grid(GRID_CALC_T0, GRID_CALC_TF, false)
+                } else {
+                    precompute_real_ftle_grid(
+                        GRID_CALC_T0,
+                        GRID_CALC_TF,
+                        false,
+                        &mercator_grid,
+                        &uo_arr,
+                        &vo_arr,
+                        (mercator_grid_dx_phys, mercator_grid_dy_phys),
+                        amount_of_time_samples,
+                        zoom_scale,
+                        display_offset_x,
+                        display_offset_y,
+                    )
+                };
+                (GRID_CALC_T0, GRID_CALC_TF, false);
+
+                for ftle_cell in ftle_cells {
+                    let mut square = Path::new();
+                    square.rect(
+                        ftle_cell.screen_x,
+                        ftle_cell.screen_y,
+                        ftle_cell.cell_w,
+                        ftle_cell.cell_h,
+                    );
+                    let rgb_values = ftle_cell.color;
+                    let stroke_paint =
+                        Paint::color(Color::rgb(rgb_values.0, rgb_values.1, rgb_values.2));
+                    canvas.fill_path(&square, &stroke_paint);
+                }
+                cached_img_ids.push(cache_image_id);
+            }
+        }
+        (_, barrier_particles) = if !USE_REAL_DATA {
+            precompute_ftle_grid(BARRIER_INSTANT, GRID_CALC_TF, true)
+        } else {
+            precompute_real_ftle_grid(
+                BARRIER_INSTANT,
+                GRID_CALC_TF,
+                true,
+                &mercator_grid,
+                &uo_arr,
+                &vo_arr,
+                (mercator_grid_dx_phys, mercator_grid_dy_phys),
+                amount_of_time_samples,
+                zoom_scale,
+                display_offset_x,
+                display_offset_y,
+            )
+        };
 
         // 4. Switch back to the main display
         canvas.set_render_target(RenderTarget::Screen);
@@ -1030,21 +1237,13 @@ impl ApplicationHandler for App {
             barrier_particles: barrier_particles,
             ftle_cells_imgs: cached_img_ids,
             current_time: BARRIER_INSTANT,
-            time_arr: file
-                .read_variable("time")
-                .expect("não foi possível acessar a variável 'time'"),
-            depth_arr: file
-                .read_variable("depth")
-                .expect("não foi possível acessar a variável 'depth'"),
+            time_arr: time_arr,
+            depth_arr: depth_arr,
             lat_arr: lat_arr,
             lon_arr: lon_arr,
             mercator_grid: mercator_grid,
-            uo_arr: file
-                .read_variable("uo")
-                .expect("não foi possível acessar a variável 'uo'"),
-            vo_arr: file
-                .read_variable("vo")
-                .expect("não foi possível acessar a variável 'vo'"),
+            uo_arr: uo_arr,
+            vo_arr: vo_arr,
         });
     }
 
@@ -1116,7 +1315,7 @@ impl ApplicationHandler for App {
                 }
             }
             WindowEvent::RedrawRequested => {
-                let dt = TIME_BETWEEN_SAMPLES;
+                let dt = ANIMATION_DT;
                 let amount_of_time_samples = state.time_arr.len();
 
                 let size = state.window.inner_size();
@@ -1128,37 +1327,37 @@ impl ApplicationHandler for App {
                     .clear_rect(0, 0, size.width, size.height, Color::rgb(150, 150, 150));
 
                 let ftle_img_paint;
-                if !USE_REAL_DATA {
-                    if SHOW_FTLE_HEATMAP {
-                        if DYNAMIC_FTLE {
-                            ftle_img_paint = Paint::image(
-                                state.ftle_cells_imgs[(state.current_time % FTLE_PERIOD)
-                                    .div_euclid(TIME_PER_FTLE)
-                                    as usize],
-                                0.0,
-                                0.0,
-                                DISPLAY_WIDTH,
-                                DISPLAY_HEIGHT,
-                                0.0,
-                                1.0,
-                            );
-                        } else {
-                            ftle_img_paint = Paint::image(
-                                state.ftle_cells_imgs[0],
-                                0.0,
-                                0.0,
-                                DISPLAY_WIDTH,
-                                DISPLAY_HEIGHT,
-                                0.0,
-                                1.0,
-                            );
-                        }
 
-                        let mut ftle_rect = Path::new();
-                        ftle_rect.rect(0.0, 0.0, DISPLAY_WIDTH, DISPLAY_HEIGHT);
-                        state.canvas.fill_path(&ftle_rect, &ftle_img_paint);
+                if SHOW_FTLE_HEATMAP {
+                    if DYNAMIC_FTLE {
+                        ftle_img_paint = Paint::image(
+                            state.ftle_cells_imgs[(state.current_time % FTLE_PERIOD)
+                                .div_euclid(TIME_PER_FTLE)
+                                as usize],
+                            0.0,
+                            0.0,
+                            DISPLAY_WIDTH,
+                            DISPLAY_HEIGHT,
+                            0.0,
+                            1.0,
+                        );
+                    } else {
+                        ftle_img_paint = Paint::image(
+                            state.ftle_cells_imgs[0],
+                            0.0,
+                            0.0,
+                            DISPLAY_WIDTH,
+                            DISPLAY_HEIGHT,
+                            0.0,
+                            1.0,
+                        );
                     }
 
+                    let mut ftle_rect = Path::new();
+                    ftle_rect.rect(0.0, 0.0, DISPLAY_WIDTH, DISPLAY_HEIGHT);
+                    state.canvas.fill_path(&ftle_rect, &ftle_img_paint);
+                }
+                if !USE_REAL_DATA {
                     for particle in &mut state.particles {
                         let mut circle = Path::new();
                         circle.circle(
@@ -1184,7 +1383,8 @@ impl ApplicationHandler for App {
                             5,
                         ); // RK4
                     }
-                } else {
+                }
+                if USE_REAL_DATA {
                     let mercator_grid_dx =
                         (state.mercator_grid[0][1].0 - state.mercator_grid[0][0].0) * state.zoom;
                     let mercator_grid_dy =
@@ -1253,7 +1453,7 @@ impl ApplicationHandler for App {
                             2.0,
                         );
                         // let mut stroke_paint = Paint::color(Color::rgb((particle.x / 2.0 * 255.0) as u8, (particle.y / 1.0 * 255.0) as u8, 125));
-                        
+
                         (particle.x, particle.y) = rk4_advect_real(
                             (particle.x, particle.y),
                             state.current_time,
@@ -1263,7 +1463,7 @@ impl ApplicationHandler for App {
                             &state.uo_arr,
                             &state.vo_arr,
                             (mercator_grid_dx_phys, mercator_grid_dy_phys),
-                            amount_of_time_samples
+                            amount_of_time_samples,
                         ); // RK4
                     }
                     let paint = Paint::color(Color::rgb(255, 255, 255));
@@ -1298,7 +1498,6 @@ impl ApplicationHandler for App {
                     //     (particle_dx, particle_dy),
                     //     (mercator_grid_dx, mercator_grid_dy),
                     // );
-
                 }
                 if SHOW_REAL_MATERIAL_BARRIER {
                     for barrier_particle in &mut state.barrier_particles {
