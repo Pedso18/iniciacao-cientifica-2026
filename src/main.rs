@@ -42,18 +42,18 @@ const GRID_ROWS: f32 = GRID_COLS / 2.0;
 const GRID_CALC_T0: f32 = 0.0;
 const GRID_CALC_TF: f32 = 10.0;
 
-const DYNAMIC_FTLE: bool = true;
-const SHOW_FTLE_HEATMAP: bool = true;
-const SHOW_REAL_MATERIAL_BARRIER: bool = false;
+const DYNAMIC_FTLE: bool = false;
+const SHOW_FTLE_HEATMAP: bool = false;
+const SHOW_REAL_MATERIAL_BARRIER: bool = true;
 const BARRIER_INSTANT: f32 = 0.0;
-const BARRIER_TOLERANCE: f32 = 0.8;
+const BARRIER_TOLERANCE: f32 = 0.3;
 
 const FTLE_PERIOD: f32 = 20.0; //depende da função fluxo que estamos utilizando
 const TIME_PER_FTLE: f32 = 0.2;
 
 //simulation settings
 const TIME_BETWEEN_SAMPLES: f32 = 1.0; //EM DIAS (CHECAR O DATASET)
-const ANIMATION_DT: f32 = 0.05;        // quanto tempo (em dias) avança por frame
+const ANIMATION_DT: f32 = 0.05; // quanto tempo (em dias) avança por frame
 
 const USE_REAL_DATA: bool = true;
 const SHOW_REAL_FLOW: bool = false;
@@ -398,7 +398,6 @@ fn precompute_real_ftle_grid(
     offset_x: f32,
     offset_y: f32,
 ) -> (Vec<FtleCell>, Vec<Particle>) {
-    
     let (x_min, y_min) = mercator_grid[0][0];
     let (x_max, y_max) = mercator_grid[mercator_grid.len() - 1][mercator_grid[0].len() - 1];
 
@@ -1500,29 +1499,66 @@ impl ApplicationHandler for App {
                     // );
                 }
                 if SHOW_REAL_MATERIAL_BARRIER {
-                    for barrier_particle in &mut state.barrier_particles {
+                    if !USE_REAL_DATA {
                         let mut circle = Path::new();
-                        circle.circle(
-                            barrier_particle.x * state.zoom + state.offset_x,
-                            barrier_particle.y * state.zoom + state.offset_y,
-                            0.001,
-                        );
-                        // let mut stroke_paint = Paint::color(Color::rgb((particle.x / 2.0 * 255.0) as u8, (particle.y / 1.0 * 255.0) as u8, 125));
+                        for barrier_particle in &mut state.barrier_particles {
+                            circle.rect(
+                                barrier_particle.x * state.zoom + state.offset_x,
+                                barrier_particle.y * state.zoom + state.offset_y,
+                                1.0,
+                                1.0,
+                            );
+                            // let mut stroke_paint = Paint::color(Color::rgb((particle.x / 2.0 * 255.0) as u8, (particle.y / 1.0 * 255.0) as u8, 125));
+
+                            // let (vx, vy) =
+                            //     placeholder_velocity_field(barrier_particle.x, barrier_particle.y, state.current_time as f32);
+                            //     barrier_particle.x += vx * dt;
+                            //     barrier_particle.y += vy * dt; // EULER EXPLICITO
+                            (barrier_particle.x, barrier_particle.y) = rk4_advect(
+                                barrier_particle.x,
+                                barrier_particle.y,
+                                state.current_time,
+                                state.current_time + dt,
+                                5,
+                            ); // RK4
+                        }
                         let mut stroke_paint = Paint::color(Color::rgb(177, 12, 12));
                         stroke_paint.set_line_width(5.0);
-                        state.canvas.stroke_path(&mut circle, &stroke_paint);
+                        state.canvas.fill_path(&mut circle, &stroke_paint);
+                    } else {
+                        let mercator_grid_dx_phys =
+                            state.mercator_grid[0][1].0 - state.mercator_grid[0][0].0;
+                        let mercator_grid_dy_phys =
+                            state.mercator_grid[1][0].1 - state.mercator_grid[0][0].1;
+                        let mut circle = Path::new();
+                        for barrier_particle in &mut state.barrier_particles {
+                            circle.rect(
+                                barrier_particle.x * state.zoom + state.offset_x,
+                                barrier_particle.y * state.zoom + state.offset_y,
+                                1.0,
+                                1.0,
+                            );
+                            // let mut stroke_paint = Paint::color(Color::rgb((particle.x / 2.0 * 255.0) as u8, (particle.y / 1.0 * 255.0) as u8, 125));
 
-                        // let (vx, vy) =
-                        //     placeholder_velocity_field(barrier_particle.x, barrier_particle.y, state.current_time as f32);
-                        //     barrier_particle.x += vx * dt;
-                        //     barrier_particle.y += vy * dt; // EULER EXPLICITO
-                        (barrier_particle.x, barrier_particle.y) = rk4_advect(
-                            barrier_particle.x,
-                            barrier_particle.y,
-                            state.current_time,
-                            state.current_time + dt,
-                            5,
-                        ); // RK4
+                            // let (vx, vy) =
+                            //     placeholder_velocity_field(barrier_particle.x, barrier_particle.y, state.current_time as f32);
+                            //     barrier_particle.x += vx * dt;
+                            //     barrier_particle.y += vy * dt; // EULER EXPLICITO
+                            (barrier_particle.x, barrier_particle.y) = rk4_advect_real(
+                                (barrier_particle.x, barrier_particle.y),
+                                state.current_time,
+                                state.current_time + dt,
+                                5,
+                                &state.mercator_grid,
+                                &state.uo_arr,
+                                &state.vo_arr,
+                                (mercator_grid_dx_phys, mercator_grid_dy_phys),
+                                amount_of_time_samples,
+                            ); // RK4
+                        }
+                        let mut stroke_paint = Paint::color(Color::rgb(177, 12, 12));
+                        stroke_paint.set_line_width(5.0);
+                        state.canvas.fill_path(&mut circle, &stroke_paint);
                     }
                 }
 
